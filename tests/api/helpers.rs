@@ -34,3 +34,9 @@ impl TestApp {
         format!("http://{}{path}", self.addr)
     }
 }
+
+/// Reads a response body as JSON, failing the test if it is not JSON.
+pub async fn json_body(response: reqwest::Response) -> serde_json::Value {
+    let bytes = response.bytes().await.expect("read the body");
+    serde_json::from_slice(&bytes).expect("the body is JSON")
+}

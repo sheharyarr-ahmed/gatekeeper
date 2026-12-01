@@ -5,6 +5,7 @@
 //! local port, which is why this library target exists (decision O12).
 
 pub mod config;
+mod error;
 mod routes;
 
 use axum::Router;
