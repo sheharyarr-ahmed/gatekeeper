@@ -1,0 +1,37 @@
+# Local Postgres and Redis for Gatekeeper. Ports bind to 127.0.0.1 only.
+# Start: docker compose -f deploy/docker-compose.yml up -d --wait
+name: gatekeeper
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      # Local-only credentials; the gateway's DATABASE_URL default matches.
+      POSTGRES_USER: gatekeeper
+      POSTGRES_PASSWORD: gatekeeper
+      POSTGRES_DB: gatekeeper
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      # Postgres 18 images keep their data in /var/lib/postgresql/18/docker.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      # Over TCP, so the socket-only server the image runs during first-time
+      # setup does not count as ready.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "gatekeeper", "-d", "gatekeeper"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  postgres-data:

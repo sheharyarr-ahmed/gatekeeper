@@ -18,6 +18,9 @@ pub enum AppError {
     NotFound,
     #[error("this path does not accept that method")]
     MethodNotAllowed,
+    /// The names of the dependencies that did not answer.
+    #[error("{} did not answer", .0.join(" and "))]
+    NotReady(Vec<&'static str>),
 }
 
 impl AppError {
@@ -25,6 +28,7 @@ impl AppError {
         match self {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::NotReady(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -33,6 +37,7 @@ impl AppError {
         match self {
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
+            Self::NotReady(_) => "not_ready",
         }
     }
 }
@@ -59,6 +64,11 @@ mod tests {
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method_not_allowed",
             ),
+            (
+                AppError::NotReady(vec!["redis"]),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not_ready",
+            ),
         ];
         for (error, status, kind) in cases {
             let message = error.to_string();
@@ -75,5 +85,17 @@ mod tests {
                 json!({ "error": { "type": kind, "message": message } })
             );
         }
+    }
+
+    #[test]
+    fn not_ready_names_every_dependency_that_failed() {
+        assert_eq!(
+            AppError::NotReady(vec!["redis"]).to_string(),
+            "redis did not answer"
+        );
+        assert_eq!(
+            AppError::NotReady(vec!["postgres", "redis"]).to_string(),
+            "postgres and redis did not answer"
+        );
     }
 }

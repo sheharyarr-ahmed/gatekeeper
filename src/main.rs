@@ -23,13 +23,13 @@ fn main() -> anyhow::Result<()> {
 #[tokio::main]
 async fn run() -> anyhow::Result<()> {
     let config = Config::load().context("invalid configuration")?;
-    let listener = TcpListener::bind(config.listen_addr)
+    let addr = config.listen_addr;
+    let app = gatekeeper::app(config).context("could not build the gateway")?;
+    let listener = TcpListener::bind(addr)
         .await
-        .with_context(|| format!("could not listen on {}", config.listen_addr))?;
+        .with_context(|| format!("could not listen on {addr}"))?;
     tracing::info!(addr = %listener.local_addr()?, "listening");
-    axum::serve(listener, gatekeeper::app())
-        .await
-        .context("server error")
+    axum::serve(listener, app).await.context("server error")
 }
 
 /// Loads `.env` when there is one. Variables already set win.

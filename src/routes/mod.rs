@@ -2,15 +2,18 @@
 
 mod health;
 
+use std::sync::Arc;
+
 use axum::{Router, routing::get};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
-use crate::error::AppError;
+use crate::{AppState, error::AppError};
 
-pub(crate) fn router() -> Router {
+pub(crate) fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(health::healthz))
+        .route("/readyz", get(health::readyz))
         // Must stay below every `.route`: it only reaches routes added before it.
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
@@ -29,6 +32,7 @@ pub(crate) fn router() -> Router {
                         .include_headers(false),
                 ),
         )
+        .with_state(state)
 }
 
 async fn not_found() -> AppError {

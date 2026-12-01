@@ -25,7 +25,10 @@ async fn wrong_method_returns_405_envelope() {
     let app = TestApp::spawn().await;
     // One wrong method per route: a route added below the 405 fallback in
     // the router would answer with axum's empty 405 and fail here.
-    let wrong_methods = [(reqwest::Method::POST, "/healthz")];
+    let wrong_methods = [
+        (reqwest::Method::POST, "/healthz"),
+        (reqwest::Method::POST, "/readyz"),
+    ];
 
     for (method, path) in wrong_methods {
         let response = app
