@@ -12,32 +12,56 @@ use axum::{
 };
 use serde_json::json;
 
+use crate::routes::BODY_LIMIT_BYTES;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
+    #[error("streaming is not supported yet: leave \"stream\" out or set it to false")]
+    StreamingNotSupported,
+    #[error("the request body could not be read")]
+    InvalidRequestBody,
     #[error("no route matches this path")]
     NotFound,
     #[error("this path does not accept that method")]
     MethodNotAllowed,
+    #[error("the request body is larger than {} MiB", BODY_LIMIT_BYTES / (1024 * 1024))]
+    RequestTooLarge,
+    #[error("the upstream provider could not be reached")]
+    UpstreamUnavailable,
+    #[error("no API key is configured for this provider")]
+    ProviderNotConfigured,
     /// The names of the dependencies that did not answer.
     #[error("{} did not answer", .0.join(" and "))]
     NotReady(Vec<&'static str>),
+    #[error("the upstream provider did not answer in time")]
+    UpstreamTimeout,
 }
 
 impl AppError {
     fn status(&self) -> StatusCode {
         match self {
+            Self::StreamingNotSupported | Self::InvalidRequestBody => StatusCode::BAD_REQUEST,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            Self::NotReady(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UpstreamUnavailable => StatusCode::BAD_GATEWAY,
+            Self::ProviderNotConfigured | Self::NotReady(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
         }
     }
 
     /// The machine-readable `type` in the envelope.
     fn kind(&self) -> &'static str {
         match self {
+            Self::StreamingNotSupported => "streaming_not_supported",
+            Self::InvalidRequestBody => "invalid_request_body",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
+            Self::RequestTooLarge => "request_too_large",
+            Self::UpstreamUnavailable => "upstream_unavailable",
+            Self::ProviderNotConfigured => "provider_not_configured",
             Self::NotReady(_) => "not_ready",
+            Self::UpstreamTimeout => "upstream_timeout",
         }
     }
 }
@@ -51,6 +75,22 @@ impl IntoResponse for AppError {
     }
 }
 
+/// Lets `?` turn a failed upstream call into 504 (any timeout, connect or
+/// total) or 502 (refused, reset, unreadable reply). The cause goes to the
+/// log only: a reqwest error carries its kind, the URL and the underlying
+/// error, never headers, so never the key.
+impl From<reqwest::Error> for AppError {
+    fn from(err: reqwest::Error) -> Self {
+        if err.is_timeout() {
+            tracing::warn!(error = ?err, "upstream timed out");
+            Self::UpstreamTimeout
+        } else {
+            tracing::warn!(error = ?err, "upstream call failed");
+            Self::UpstreamUnavailable
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,6 +98,16 @@ mod tests {
     #[tokio::test]
     async fn each_error_maps_to_its_status_and_type() {
         let cases = [
+            (
+                AppError::StreamingNotSupported,
+                StatusCode::BAD_REQUEST,
+                "streaming_not_supported",
+            ),
+            (
+                AppError::InvalidRequestBody,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_body",
+            ),
             (AppError::NotFound, StatusCode::NOT_FOUND, "not_found"),
             (
                 AppError::MethodNotAllowed,
@@ -65,9 +115,29 @@ mod tests {
                 "method_not_allowed",
             ),
             (
+                AppError::RequestTooLarge,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_too_large",
+            ),
+            (
+                AppError::UpstreamUnavailable,
+                StatusCode::BAD_GATEWAY,
+                "upstream_unavailable",
+            ),
+            (
+                AppError::ProviderNotConfigured,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider_not_configured",
+            ),
+            (
                 AppError::NotReady(vec!["redis"]),
                 StatusCode::SERVICE_UNAVAILABLE,
                 "not_ready",
+            ),
+            (
+                AppError::UpstreamTimeout,
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
             ),
         ];
         for (error, status, kind) in cases {
@@ -96,6 +166,14 @@ mod tests {
         assert_eq!(
             AppError::NotReady(vec!["postgres", "redis"]).to_string(),
             "postgres and redis did not answer"
+        );
+    }
+
+    #[test]
+    fn request_too_large_names_the_limit() {
+        assert_eq!(
+            AppError::RequestTooLarge.to_string(),
+            "the request body is larger than 2 MiB"
         );
     }
 }

@@ -2,14 +2,32 @@ use std::net::SocketAddr;
 
 use gatekeeper::config::Config;
 use tokio::net::TcpListener;
+use wiremock::MockServer;
 
 /// Appended to assertions that need the local stack, so a red test says how
 /// to fix it instead of skipping (S0 plan, answer 4).
 pub const START_THE_STACK: &str = "Is the local stack up? Start it with: docker compose -f deploy/docker-compose.yml up -d --wait";
 
-/// Settings for a test gateway: the defaults, which point at the compose stack.
+/// A made-up provider key: tests never hold a real one (Rule 6).
+pub const TEST_PROVIDER_KEY: &str = "sk-test-not-a-real-key";
+
+/// Settings for a test gateway: the defaults, which point at the compose
+/// stack, except the OpenAI upstream. That goes to a closed local port, so a
+/// test that forgets its mock can never reach the real provider (Rule 6).
 pub fn test_config() -> Config {
-    Config::default()
+    Config {
+        openai_base_url: "http://127.0.0.1:9".into(),
+        ..Config::default()
+    }
+}
+
+/// Settings whose OpenAI upstream is `upstream`, with the made-up key.
+pub fn config_with_upstream(upstream: &MockServer) -> Config {
+    Config {
+        openai_base_url: upstream.uri(),
+        openai_api_key: Some(TEST_PROVIDER_KEY.into()),
+        ..test_config()
+    }
 }
 
 /// A gateway serving on a random local port, and a client to call it.

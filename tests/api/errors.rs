@@ -28,6 +28,7 @@ async fn wrong_method_returns_405_envelope() {
     let wrong_methods = [
         (reqwest::Method::POST, "/healthz"),
         (reqwest::Method::POST, "/readyz"),
+        (reqwest::Method::GET, "/openai/v1/chat/completions"),
     ];
 
     for (method, path) in wrong_methods {

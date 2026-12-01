@@ -7,6 +7,7 @@
 pub mod config;
 mod error;
 mod routes;
+mod upstream;
 
 use std::{sync::Arc, time::Duration};
 
@@ -15,7 +16,7 @@ use axum::Router;
 use secrecy::ExposeSecret;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
-use crate::config::Config;
+use crate::{config::Config, upstream::openai::OpenAi};
 
 /// How long `/readyz` waits for each dependency.
 const READY_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -26,6 +27,7 @@ const READY_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) struct AppState {
     pub(crate) db: PgPool,
     pub(crate) redis: redis::Client,
+    pub(crate) openai: OpenAi,
 }
 
 impl AppState {
@@ -38,7 +40,14 @@ impl AppState {
             .context("DATABASE_URL is not a valid Postgres URL")?;
         let redis = redis::Client::open(config.redis_url.expose_secret())
             .context("REDIS_URL is not a valid Redis URL")?;
-        Ok(Self { db, redis })
+        let client = upstream::http_client(config.upstream_timeout)
+            .context("could not build the upstream HTTP client")?;
+        let openai = OpenAi::new(
+            &config.openai_base_url,
+            config.openai_api_key.as_ref(),
+            client,
+        )?;
+        Ok(Self { db, redis, openai })
     }
 }
 

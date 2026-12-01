@@ -1,0 +1,222 @@
+//! The OpenAI passthrough, against a wiremock upstream. No test calls a real
+//! provider (Rule 6).
+
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{any, body_bytes, header, method, path},
+};
+
+use crate::helpers::{
+    TEST_PROVIDER_KEY, TestApp, closed_port, config_with_upstream, json_body, test_config,
+};
+
+const CHAT: &str = "/openai/v1/chat/completions";
+const REQUEST: &str = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Say hi"}]}"#;
+
+/// An upstream that must not be called. wiremock checks `expect(0)` when it
+/// drops at the end of the test.
+async fn upstream_never_called() -> MockServer {
+    let upstream = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+    upstream
+}
+
+async fn post_chat(app: &TestApp, body: impl Into<reqwest::Body>) -> reqwest::Response {
+    app.client
+        .post(app.url(CHAT))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .expect("call chat completions")
+}
+
+#[tokio::test]
+async fn chat_completion_returns_the_upstream_json_unchanged() {
+    let upstream = MockServer::start().await;
+    let reply = r#"{"id":"chatcmpl-s0","object":"chat.completion","model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"Hi!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}"#;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("content-type", "application/json"))
+        .and(header(
+            "authorization",
+            format!("Bearer {TEST_PROVIDER_KEY}").as_str(),
+        ))
+        .and(body_bytes(REQUEST))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(reply, "application/json"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
+
+    let response = post_chat(&app, REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(
+        response.bytes().await.expect("read the body"),
+        reply.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn client_authorization_is_never_forwarded() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
+
+    app.client
+        .post(app.url(CHAT))
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer sk-client-key-must-not-travel")
+        .header("x-client-header", "must-not-travel")
+        .body(REQUEST)
+        .send()
+        .await
+        .expect("call chat completions");
+
+    let received = upstream
+        .received_requests()
+        .await
+        .expect("wiremock records requests");
+    assert_eq!(received.len(), 1);
+    let headers = &received[0].headers;
+    let authorizations: Vec<&str> = headers
+        .get_all("authorization")
+        .iter()
+        .map(|value| value.to_str().expect("an ASCII header"))
+        .collect();
+    assert_eq!(authorizations, [format!("Bearer {TEST_PROVIDER_KEY}")]);
+    assert!(
+        headers.get("x-client-header").is_none(),
+        "only content-type crosses from the client"
+    );
+}
+
+#[tokio::test]
+async fn upstream_error_status_and_body_pass_through() {
+    let upstream = MockServer::start().await;
+    let error = r#"{"error":{"message":"Rate limit reached for gpt-4o-mini","type":"requests","param":null,"code":"rate_limit_exceeded"}}"#;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(429).set_body_raw(error, "application/json"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
+
+    let response = post_chat(&app, REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(
+        response.bytes().await.expect("read the body"),
+        error.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn unreachable_upstream_returns_502_without_leaking_the_key() {
+    let port = closed_port().await;
+    let mut config = test_config();
+    config.openai_base_url = format!("http://127.0.0.1:{port}");
+    config.openai_api_key = Some(TEST_PROVIDER_KEY.into());
+    let app = TestApp::spawn_with(config).await;
+
+    let response = post_chat(&app, REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = response.text().await.expect("read the body");
+    assert!(!body.contains(TEST_PROVIDER_KEY), "{body}");
+    assert!(
+        !body.contains(&port.to_string()),
+        "the upstream address must not reach the client: {body}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&body).expect("the body is JSON");
+    assert_eq!(body["error"]["type"], "upstream_unavailable");
+}
+
+#[tokio::test]
+async fn slow_upstream_returns_504() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw("{}", "application/json")
+                .set_delay(Duration::from_secs(2)),
+        )
+        .mount(&upstream)
+        .await;
+    let mut config = config_with_upstream(&upstream);
+    config.upstream_timeout = Duration::from_millis(200);
+    let app = TestApp::spawn_with(config).await;
+
+    let response = post_chat(&app, REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        json_body(response).await["error"]["type"],
+        "upstream_timeout"
+    );
+}
+
+#[tokio::test]
+async fn stream_true_returns_400_without_calling_upstream() {
+    let upstream = upstream_never_called().await;
+    let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
+
+    let response = post_chat(
+        &app,
+        r#"{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"Say hi"}]}"#,
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(response).await["error"]["type"],
+        "streaming_not_supported"
+    );
+}
+
+#[tokio::test]
+async fn missing_provider_key_returns_503_without_calling_upstream() {
+    let upstream = upstream_never_called().await;
+    let mut config = config_with_upstream(&upstream);
+    config.openai_api_key = None;
+    let app = TestApp::spawn_with(config).await;
+
+    let response = post_chat(&app, REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        json_body(response).await["error"]["type"],
+        "provider_not_configured"
+    );
+}
+
+#[tokio::test]
+async fn oversized_body_returns_413_envelope() {
+    let upstream = upstream_never_called().await;
+    let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
+
+    let response = post_chat(&app, vec![b' '; 2 * 1024 * 1024 + 1]).await;
+
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        json_body(response).await["error"]["type"],
+        "request_too_large"
+    );
+}
