@@ -1,0 +1,5 @@
+//! Integration tests: the real router, served on a random local port.
+//! One test binary (this file plus its modules), so Cargo links once.
+
+mod health;
+mod helpers;
