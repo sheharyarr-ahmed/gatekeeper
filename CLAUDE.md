@@ -50,7 +50,7 @@ A Rust gateway in front of the OpenAI and Anthropic APIs: streaming passthrough,
 3. Failover and retries happen only before the first byte reaches the client.
 4. Streams are forwarded event by event as each event completes, never held longer than one event.
 5. Money is integer micro-dollars. Prices live in config with a date, never in code.
-6. Tests never call real providers. Upstreams are mocked with wiremock.
+6. Tests never call real providers: upstreams are wiremock, a scripted local TCP server, or the demo mock. Every run of the binary that is not Sheharyar's smoke points every upstream at a local address, and a real key is never in `.env` (O14).
 
 ## Commands
 
