@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 axum = "0.8.9"
+bytes = "1.12.2"
 dotenvy = "0.15.7"
 figment = { version = "0.10.19", features = ["env"] }
 redis = { version = "1.8.3", default-features = false, features = ["tokio-comp"] }
