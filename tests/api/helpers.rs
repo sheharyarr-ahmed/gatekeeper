@@ -19,12 +19,16 @@ pub const START_THE_STACK: &str = "Is the local stack up? Start it with: docker 
 pub const TEST_PROVIDER_KEY: &str = "sk-test-not-a-real-key";
 
 /// Settings for a test gateway: the defaults, which point at the compose
-/// stack, except the upstreams. Both go to a closed local port, so a test
-/// that forgets its mock can never reach a real provider (Rule 6).
+/// stack, except the upstreams and the prices. Both upstreams go to a closed
+/// local port, so a test that forgets its mock can never reach a real
+/// provider (Rule 6). Prices come from the test fixture, so a real price
+/// change never breaks a test; its path is absolute, so a test that moves
+/// the process directory cannot hide it.
 pub fn test_config() -> Config {
     Config {
         openai_base_url: "http://127.0.0.1:9".into(),
         anthropic_base_url: "http://127.0.0.1:9".into(),
+        prices_file: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/prices.toml").into(),
         ..Config::default()
     }
 }

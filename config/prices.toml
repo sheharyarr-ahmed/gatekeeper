@@ -1,0 +1,132 @@
+# Gatekeeper's price table, read once at startup (GATEKEEPER_PRICES_FILE).
+#
+# Prices are USD per million tokens, written as the provider's pricing page
+# prints them, and parsed exactly into integer micro-dollars: no floats. A
+# model missing here is still served; its usage row keeps the tokens and
+# leaves the cost empty.
+#
+# A price change is a config change: update the rows, as_of and source
+# together.
+
+[openai]
+as_of = "2026-12-02"
+source = "https://developers.openai.com/api/docs/pricing"
+# Standard prices. The 10% regional-processing uplift is not applied: this
+# table assumes OpenAI's global endpoint. Long context starts above 272,000
+# prompt tokens ("Long context: >272K input tokens").
+#
+# Cache writes on GPT-6.x are derived, not printed on the pricing page:
+# 1.25 x the uncached input rate, from the prompt-caching guide's rule for
+# "GPT-5.6 and later" (https://developers.openai.com/api/docs/guides/prompt-caching).
+# This assumes GPT-6.x counts as "later". They are marked "derived" below.
+
+[[openai.models]]
+ids = ["gpt-6.2-astra"]
+rates.input = "8.00"
+rates.cached_input = "0.40"
+rates.cache_write = "10.00" # derived
+rates.output = "40.00"
+long_context.above_prompt_tokens = 272_000
+long_context.rates.input = "16.00"
+long_context.rates.cached_input = "0.80"
+long_context.rates.cache_write = "20.00" # derived
+long_context.rates.output = "60.00"
+
+[[openai.models]]
+ids = ["gpt-6.2-sol"]
+rates.input = "2.00"
+rates.cached_input = "0.10"
+rates.cache_write = "2.50" # derived
+rates.output = "10.00"
+long_context.above_prompt_tokens = 272_000
+long_context.rates.input = "4.00"
+long_context.rates.cached_input = "0.20"
+long_context.rates.cache_write = "5.00" # derived
+long_context.rates.output = "15.00"
+
+[[openai.models]]
+ids = ["gpt-6.1-terra"]
+rates.input = "1.00"
+rates.cached_input = "0.05"
+rates.cache_write = "1.25" # derived
+rates.output = "5.00"
+long_context.above_prompt_tokens = 272_000
+long_context.rates.input = "2.00"
+long_context.rates.cached_input = "0.10"
+long_context.rates.cache_write = "2.50" # derived
+long_context.rates.output = "7.50"
+
+[[openai.models]]
+ids = ["gpt-6-luna"]
+rates.input = "0.10"
+rates.cached_input = "0.01"
+rates.cache_write = "0.125" # derived
+rates.output = "0.50"
+long_context.above_prompt_tokens = 272_000
+long_context.rates.input = "0.20"
+long_context.rates.cached_input = "0.02"
+long_context.rates.cache_write = "0.25" # derived
+long_context.rates.output = "0.75"
+
+[[openai.models]]
+# Earlier models have "No additional cache-write charge" (the prompt-caching
+# guide), so cache writes are billed as ordinary input.
+ids = ["gpt-4o-mini", "gpt-4o-mini-2024-07-18"]
+rates.input = "0.15"
+rates.cached_input = "0.075"
+rates.cache_write = "0.15"
+rates.output = "0.60"
+
+[anthropic]
+as_of = "2026-12-02"
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+# cache_write_5m is the default 5-minute cache lifetime; cache_write_1h the
+# 1-hour one.
+
+[[anthropic.models]]
+ids = ["claude-fable-5-2"]
+rates.input = "8"
+rates.cache_write_5m = "10"
+rates.cache_write_1h = "16"
+rates.cache_read = "0.20"
+rates.output = "40"
+
+[[anthropic.models]]
+ids = ["claude-opus-5-5"]
+rates.input = "4"
+rates.cache_write_5m = "5"
+rates.cache_write_1h = "8"
+rates.cache_read = "0.20"
+rates.output = "20"
+
+[[anthropic.models]]
+ids = ["claude-sonnet-5-5"]
+rates.input = "2"
+rates.cache_write_5m = "2.50"
+rates.cache_write_1h = "4"
+rates.cache_read = "0.10"
+rates.output = "10"
+
+[[anthropic.models]]
+# "A request whose prompt is over 100,000 tokens pays higher prices"; the
+# prompt counts all of its input tokens, cache reads and writes included.
+ids = ["claude-haiku-5-5"]
+rates.input = "0.10"
+rates.cache_write_5m = "0.125"
+rates.cache_write_1h = "0.20"
+rates.cache_read = "0.01"
+rates.output = "0.50"
+long_context.above_prompt_tokens = 100_000
+long_context.rates.input = "0.50"
+long_context.rates.cache_write_5m = "0.625"
+long_context.rates.cache_write_1h = "1"
+long_context.rates.cache_read = "0.05"
+long_context.rates.output = "2.50"
+
+[[anthropic.models]]
+ids = ["claude-haiku-4-5-20251001"]
+rates.input = "1"
+rates.cache_write_5m = "1.25"
+rates.cache_write_1h = "2"
+rates.cache_read = "0.10"
+rates.output = "5"

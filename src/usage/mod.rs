@@ -4,6 +4,8 @@
 //! how the exchange ended. For now its end is one log line; the usage row
 //! arrives with the `usage_events` table.
 
+pub(crate) mod prices;
+
 use std::time::Instant;
 
 use axum::http::StatusCode;

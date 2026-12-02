@@ -5,7 +5,7 @@
 //! the two connection URLs keep the names other tools use (`DATABASE_URL`,
 //! `REDIS_URL`).
 
-use std::{env, net::SocketAddr, time::Duration};
+use std::{env, net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::bail;
 use figment::{Figment, providers::Env};
@@ -68,6 +68,10 @@ pub struct Config {
     /// Anthropic documents 128 MB for the Messages API.
     #[serde(deserialize_with = "at_least_one")]
     pub anthropic_max_body_mib: u32,
+    /// `GATEKEEPER_PRICES_FILE`: the dated price table, relative to the
+    /// working directory (the repo root under `cargo run` and `cargo test`).
+    /// Missing or invalid, it stops startup.
+    pub prices_file: PathBuf,
 }
 
 impl Default for Config {
@@ -89,6 +93,7 @@ impl Default for Config {
             upstream_idle_timeout: Duration::from_secs(600),
             openai_max_body_mib: 512,
             anthropic_max_body_mib: 128,
+            prices_file: PathBuf::from("config/prices.toml"),
         }
     }
 }
@@ -172,6 +177,7 @@ mod tests {
             assert!(config.anthropic_workspace_id.is_none());
             assert_eq!(config.upstream_first_byte_timeout, Duration::from_secs(600));
             assert_eq!(config.upstream_idle_timeout, Duration::from_secs(600));
+            assert_eq!(config.prices_file, PathBuf::from("config/prices.toml"));
             Ok(())
         });
     }
@@ -183,6 +189,20 @@ mod tests {
             jail.set_env("GATEKEEPER_LISTEN_ADDR", "127.0.0.1:8090");
             let config = Config::load().expect("config loads");
             assert_eq!(config.listen_addr, SocketAddr::from(([127, 0, 0, 1], 8090)));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn prices_file_comes_from_its_setting() {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.set_env("GATEKEEPER_PRICES_FILE", "/etc/gatekeeper/prices.toml");
+            let config = Config::load().expect("config loads");
+            assert_eq!(
+                config.prices_file,
+                PathBuf::from("/etc/gatekeeper/prices.toml")
+            );
             Ok(())
         });
     }

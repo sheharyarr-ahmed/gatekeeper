@@ -1,0 +1,61 @@
+# Prices for tests: made-up models and round numbers, so a real price change
+# never breaks a test. The shipped table is config/prices.toml.
+
+[openai]
+as_of = "2026-01-01"
+source = "https://example.com/test-prices"
+
+[[openai.models]]
+ids = ["test-gpt", "test-gpt-2026-01-01"]
+rates.input = "2.00"
+rates.cached_input = "0.50"
+rates.cache_write = "2.50"
+rates.output = "8.00"
+
+[[openai.models]]
+ids = ["test-gpt-long"]
+rates.input = "1.00"
+rates.cached_input = "0.25"
+rates.cache_write = "1.25"
+rates.output = "4.00"
+long_context.above_prompt_tokens = 272_000
+long_context.rates.input = "2.00"
+long_context.rates.cached_input = "0.50"
+long_context.rates.cache_write = "2.50"
+long_context.rates.output = "6.00"
+
+[[openai.models]]
+# Half a micro-dollar per token, and just under half for output: for the
+# rounding tests.
+ids = ["test-gpt-round"]
+rates.input = "0.50"
+rates.cached_input = "0.50"
+rates.cache_write = "0.50"
+rates.output = "0.499999"
+
+[anthropic]
+as_of = "2026-01-02"
+source = "https://example.com/test-prices"
+
+[[anthropic.models]]
+ids = ["test-claude"]
+rates.input = "3"
+rates.cache_write_5m = "3.75"
+rates.cache_write_1h = "6"
+rates.cache_read = "0.30"
+rates.output = "15"
+
+[[anthropic.models]]
+# The shape of Haiku 5.5's tier: higher prices above 100,000 prompt tokens.
+ids = ["test-claude-tiered"]
+rates.input = "1"
+rates.cache_write_5m = "1.25"
+rates.cache_write_1h = "2"
+rates.cache_read = "0.10"
+rates.output = "5"
+long_context.above_prompt_tokens = 100_000
+long_context.rates.input = "2"
+long_context.rates.cache_write_5m = "2.50"
+long_context.rates.cache_write_1h = "4"
+long_context.rates.cache_read = "0.20"
+long_context.rates.output = "10"

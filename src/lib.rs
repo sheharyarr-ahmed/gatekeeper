@@ -21,6 +21,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use crate::{
     config::Config,
     upstream::{Timeouts, anthropic::Anthropic, openai::OpenAi},
+    usage::prices::Prices,
 };
 
 /// How long `/readyz` waits for each dependency.
@@ -41,6 +42,12 @@ pub(crate) struct AppState {
     pub(crate) anthropic: Anthropic,
     /// The Anthropic route's body limit, in MiB, for its 413 message.
     pub(crate) anthropic_max_body_mib: u32,
+    /// The dated price table, loaded at startup.
+    #[expect(
+        dead_code,
+        reason = "the usage rows read the prices from a later commit"
+    )]
+    pub(crate) prices: Prices,
 }
 
 impl AppState {
@@ -53,6 +60,7 @@ impl AppState {
             .context("DATABASE_URL is not a valid Postgres URL")?;
         let redis = redis::Client::open(config.redis_url.expose_secret())
             .context("REDIS_URL is not a valid Redis URL")?;
+        let prices = Prices::load(&config.prices_file)?;
         let client = upstream::http_client().context("could not build the upstream HTTP client")?;
         let timeouts = Timeouts {
             first_byte: config.upstream_first_byte_timeout,
@@ -80,6 +88,7 @@ impl AppState {
             openai_max_body_mib: config.openai_max_body_mib,
             anthropic,
             anthropic_max_body_mib: config.anthropic_max_body_mib,
+            prices,
         })
     }
 }
@@ -90,4 +99,23 @@ impl AppState {
 pub fn app(config: Config) -> anyhow::Result<Router> {
     let state = AppState::new(config)?;
     Ok(routes::router(Arc::new(state)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A runtime, as in main: building the Postgres pool spawns a task.
+    #[tokio::test]
+    async fn startup_stops_naming_a_missing_price_file() {
+        let config = Config {
+            prices_file: "no/such/prices.toml".into(),
+            ..Config::default()
+        };
+        let err = app(config).expect_err("startup stops");
+        assert!(
+            format!("{err:#}").contains("no/such/prices.toml"),
+            "{err:#}"
+        );
+    }
 }
