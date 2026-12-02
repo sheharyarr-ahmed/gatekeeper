@@ -450,8 +450,10 @@ mod tests {
     }
 
     #[test]
-    fn openai_long_context_rates_apply_above_272k() {
-        // 1,000 output tokens: $4 per million at the base rate, $6 above.
+    fn openai_long_context_rates_apply_only_above_the_threshold() {
+        // The fixture's long-context model has GPT-6.x's 272,000 threshold.
+        // The shipped rows stay out of tests, so a price change never breaks
+        // one. 1,000 output tokens: $4 per million at the base rate, $6 above.
         assert_eq!(
             openai("test-gpt-long", 272_000, 0, 0, 1_000),
             272_000 + 4_000
@@ -484,9 +486,10 @@ mod tests {
     }
 
     #[test]
-    fn haiku_5_5_prompt_over_100k_uses_the_higher_tier() {
-        // The fixture's tiered model has Haiku 5.5's shape. The prompt counts
-        // input, cache reads and both kinds of cache writes.
+    fn anthropic_prompt_over_the_threshold_uses_the_higher_tier() {
+        // The fixture's tiered model has Haiku 5.5's shape; the shipped row
+        // stays out of tests, so a price change never breaks one. The prompt
+        // counts input, cache reads and both kinds of cache writes.
         let at_threshold = AnthropicTokens {
             input: 40_000,
             cache_read: 30_000,
