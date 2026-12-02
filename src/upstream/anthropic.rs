@@ -15,8 +15,7 @@ use secrecy::SecretString;
 use super::{Reply, Timeouts, bearer, call, endpoint_url};
 use crate::{
     error::AppError,
-    stream::Protocol,
-    usage::{Exchange, Provider},
+    usage::{Exchange, Provider, Reader},
 };
 
 const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
@@ -100,7 +99,7 @@ impl Anthropic {
         }
         // Armed just before the request goes (review change 2).
         let exchange = Exchange::start(Provider::Anthropic, started);
-        call(request, exchange, self.timeouts, Protocol::Anthropic).await
+        call(request, exchange, self.timeouts, Reader::anthropic()).await
     }
 }
 

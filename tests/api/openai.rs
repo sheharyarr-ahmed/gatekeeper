@@ -32,6 +32,11 @@ const EVENT_2: &str = concat!(
     "\n\n"
 );
 const DONE: &str = "data: [DONE]\n\n";
+/// The usage chunk O1 describes: `choices` is empty and `usage` an object.
+const USAGE_CHUNK: &str = concat!(
+    r#"data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"gpt-4o-mini","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}"#,
+    "\n\n"
+);
 
 /// Settings whose OpenAI upstream follows `steps`, with the made-up key.
 fn scripted_config(steps: Vec<Step>) -> Config {
@@ -232,6 +237,65 @@ async fn stream_true_is_forwarded_and_streamed() {
 }
 
 #[tokio::test]
+async fn openai_stream_without_usage_gets_it_added_upstream_and_filtered_for_the_client() {
+    let upstream = MockServer::start().await;
+    let stream = [EVENT_1, EVENT_2, USAGE_CHUNK, DONE].concat();
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
+
+    let response = post_chat(
+        &app,
+        r#"{"model":"gpt-4o-mini", "stream":true,"temperature":1e2,"messages":[{"role":"user","content":"Say hi"}]}"#,
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_within_3s(response).await,
+        [EVENT_1, EVENT_2, DONE].concat().as_bytes(),
+        "every event but the usage chunk, byte for byte"
+    );
+    let received = upstream
+        .received_requests()
+        .await
+        .expect("wiremock records requests");
+    assert_eq!(
+        std::str::from_utf8(&received[0].body).expect("a UTF-8 body"),
+        r#"{"model":"gpt-4o-mini","stream":true,"temperature":1e2,"messages":[{"role":"user","content":"Say hi"}],"stream_options":{"include_usage":true}}"#,
+        "values as the client wrote them; include_usage added last"
+    );
+}
+
+#[tokio::test]
+async fn openai_stream_that_asks_for_usage_is_forwarded_byte_for_byte() {
+    let upstream = MockServer::start().await;
+    let stream = [EVENT_1, EVENT_2, USAGE_CHUNK, DONE].concat();
+    let request = r#"{ "model": "gpt-4o-mini", "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "Say hi"}] }"#;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_bytes(request))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(stream.clone(), "text/event-stream"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
+
+    let response = post_chat(&app, request).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_within_3s(response).await,
+        stream.as_bytes(),
+        "the usage chunk the client asked for reaches it"
+    );
+}
+
+#[tokio::test]
 async fn missing_provider_key_returns_503_without_calling_upstream() {
     let upstream = upstream_never_called().await;
     let mut config = config_with_upstream(&upstream);
@@ -352,9 +416,15 @@ async fn unreadable_stream_body_still_streams_unbuffered() {
         Step::Send([chunk(DONE).as_slice(), LAST_CHUNK].concat()),
     ]))
     .await;
-    // serde_json refuses the lone surrogate escape, so Gatekeeper cannot see
-    // "stream": true in the body. The reply's content-type decides.
-    let body = r#"{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"Say hi \ud83d"}]}"#;
+    // serde_json refuses a leading byte order mark, so Gatekeeper cannot see
+    // "stream": true in the body, and sends it as it came. The reply's
+    // content-type decides. (A lone surrogate escape no longer serves: the
+    // usage edit only scans values, and serde_json scanning a string checks
+    // just the hex digits of a \u escape.)
+    let body = concat!(
+        "\u{feff}",
+        r#"{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"Say hi"}]}"#
+    );
 
     let mut response = tokio::time::timeout(Duration::from_secs(3), post_chat(&app, body))
         .await

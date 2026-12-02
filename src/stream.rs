@@ -27,7 +27,7 @@ use tokio::time::{Instant, Sleep, sleep, timeout_at};
 
 use crate::{
     error::AppError,
-    usage::{Exchange, Outcome},
+    usage::{Exchange, Outcome, Reader},
 };
 
 /// Largest event held whole. A bigger one is passed on in pieces as it
@@ -178,15 +178,15 @@ impl EventSplitter {
         pieces
     }
 
-    /// Called once the upstream has ended. A stream whose lines end with a
-    /// lone CR has its last event completed here, since the byte that could
-    /// have been an LF never came.
     /// True while an oversized event is being passed through: some of its
     /// bytes have gone out, and its end has not arrived yet.
     pub(crate) fn passing_through(&self) -> bool {
         self.oversized
     }
 
+    /// Called once the upstream has ended. A stream whose lines end with a
+    /// lone CR has its last event completed here, since the byte that could
+    /// have been an LF never came.
     pub(crate) fn finish(mut self) -> Leftover {
         if self.scan.end_after_cr {
             // A lone CR ended the last event's blank line, so it is complete.
@@ -364,6 +364,9 @@ pub(crate) struct Forward {
     /// `None` once the upstream has stopped.
     splitter: Option<EventSplitter>,
     protocol: Protocol,
+    /// Reads the reply's usage from each event, and names the one event the
+    /// client must not get.
+    reader: Reader,
     idle: Duration,
     /// Fires when the upstream has been quiet for `idle`; reset by each chunk.
     idle_timer: Pin<Box<Sleep>>,
@@ -383,11 +386,12 @@ pub(crate) struct Forward {
 }
 
 impl Forward {
-    pub(crate) fn new(response: reqwest::Response, protocol: Protocol, idle: Duration) -> Self {
+    pub(crate) fn new(response: reqwest::Response, reader: Reader, idle: Duration) -> Self {
         Self {
             upstream: Some(Box::pin(response.bytes_stream())),
             splitter: Some(EventSplitter::new()),
-            protocol,
+            protocol: reader.protocol(),
+            reader,
             idle,
             idle_timer: Box::pin(sleep(idle)),
             ready: VecDeque::new(),
@@ -444,7 +448,9 @@ impl Forward {
         match piece {
             Piece::Event(event) => {
                 self.saw_final |= self.protocol.is_final(&event);
-                self.ready.push_back(event.raw().clone());
+                if self.reader.event(&event) {
+                    self.ready.push_back(event.raw().clone());
+                }
                 self.last_event = Some(event);
             }
             Piece::Passthrough(bytes) => self.ready.push_back(bytes),
@@ -489,7 +495,8 @@ impl Forward {
             self.push_error_event(StreamError::Unavailable);
             Outcome::StreamInterrupted
         };
-        if let Some(exchange) = self.exchange.take() {
+        if let Some(mut exchange) = self.exchange.take() {
+            exchange.record(self.reader.take_usage());
             exchange.finish(outcome);
         }
     }
@@ -539,6 +546,32 @@ impl Stream for Forward {
                 },
             }
         }
+    }
+}
+
+/// A stream dropped before it ended (the client left) still hands its
+/// exchange the usage read so far, which is then logged with the exchange.
+impl Drop for Forward {
+    fn drop(&mut self) {
+        if let Some(exchange) = self.exchange.as_mut() {
+            exchange.record(self.reader.take_usage());
+        }
+    }
+}
+
+#[cfg(test)]
+impl Event {
+    /// The events of `stream`, which ends with a blank line, as the
+    /// splitter hands them on.
+    pub(crate) fn all_of(stream: &[u8]) -> Vec<Self> {
+        EventSplitter::new()
+            .push(Bytes::copy_from_slice(stream))
+            .into_iter()
+            .map(|piece| match piece {
+                Piece::Event(event) => event,
+                Piece::Passthrough(_) => panic!("test events are small"),
+            })
+            .collect()
     }
 }
 

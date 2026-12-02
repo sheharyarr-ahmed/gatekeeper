@@ -16,8 +16,8 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::{
     error::AppError,
-    stream::{Forward, Protocol},
-    usage::{Exchange, Outcome},
+    stream::Forward,
+    usage::{Exchange, Outcome, Reader},
 };
 
 /// Connect timeout for every upstream; the official OpenAI and Anthropic
@@ -86,11 +86,11 @@ pub(crate) enum Reply {
         body: Bytes,
     },
     /// A stream whose first event has arrived; the rest is passed on as it
-    /// comes.
+    /// comes. Boxed: the stream's state is far larger than a whole reply's.
     Stream {
         status: StatusCode,
         content_type: Option<HeaderValue>,
-        body: Forward,
+        body: Box<Forward>,
     },
 }
 
@@ -128,15 +128,24 @@ impl IntoResponse for Reply {
 /// Sends `request` and answers with the upstream's reply. A reply with the
 /// content-type `text/event-stream` is streamed once its first event has
 /// arrived; any other is read whole. `exchange` is armed before the request
-/// goes, so it sees every ending, a cancelled handler included.
+/// goes, so it sees every ending, a cancelled handler included. `reader`
+/// reads the reply's usage for it, in the provider's format.
 pub(crate) async fn call(
     request: reqwest::RequestBuilder,
     mut exchange: Exchange,
     timeouts: Timeouts,
-    protocol: Protocol,
+    reader: Reader,
 ) -> Result<Reply, AppError> {
     let first_byte_deadline = Instant::now() + timeouts.first_byte;
-    let reply = match answer(request, first_byte_deadline, timeouts, protocol).await {
+    let reply = match answer(
+        request,
+        first_byte_deadline,
+        timeouts,
+        reader,
+        &mut exchange,
+    )
+    .await
+    {
         Ok(reply) => reply,
         Err(err) => {
             exchange.fail(&err);
@@ -164,11 +173,15 @@ pub(crate) async fn call(
     })
 }
 
+/// Reads the reply: a stream up to its first event, with `reader` going
+/// along to read the rest; any other body whole, its usage recorded on
+/// `exchange` at once.
 async fn answer(
     request: reqwest::RequestBuilder,
     first_byte_deadline: Instant,
     timeouts: Timeouts,
-    protocol: Protocol,
+    mut reader: Reader,
+    exchange: &mut Exchange,
 ) -> Result<Reply, AppError> {
     let response = send(request, first_byte_deadline).await?;
     let status = response.status();
@@ -183,7 +196,7 @@ async fn answer(
     }
     let content_type = response.headers().get(CONTENT_TYPE).cloned();
     if is_event_stream(response.headers()) {
-        let mut body = Forward::new(response, protocol, timeouts.idle);
+        let mut body = Box::new(Forward::new(response, reader, timeouts.idle));
         body.first_event(first_byte_deadline).await?;
         Ok(Reply::Stream {
             status,
@@ -192,6 +205,11 @@ async fn answer(
         })
     } else {
         let body = read_whole(response, first_byte_deadline, timeouts.idle).await?;
+        // An error reply carries no usage: its tokens stay empty.
+        if status.is_success() {
+            reader.whole(&body);
+            exchange.record(reader.take_usage());
+        }
         Ok(Reply::Whole {
             status,
             content_type,

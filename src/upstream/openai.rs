@@ -1,4 +1,4 @@
-//! OpenAI's chat completions endpoint, called with the body unchanged.
+//! OpenAI's chat completions endpoint.
 
 use std::time::Instant;
 
@@ -14,8 +14,7 @@ use secrecy::SecretString;
 use super::{Reply, Timeouts, bearer, call, endpoint_url};
 use crate::{
     error::AppError,
-    stream::Protocol,
-    usage::{Exchange, Provider},
+    usage::{Exchange, Provider, Reader},
 };
 
 pub(crate) struct OpenAi {
@@ -44,14 +43,17 @@ impl OpenAi {
         })
     }
 
-    /// Sends `body` byte for byte with the server's key. Of the client's
-    /// headers only `content-type` goes along; its `Authorization` never does.
+    /// Sends `body` as given, with the server's key. Of the client's headers
+    /// only `content-type` goes along; its `Authorization` never does.
     /// `started` is when the request arrived, before its body was read.
+    /// `drop_usage_chunk`: the route asked for usage the client did not, so
+    /// the stream's usage chunk is not passed on.
     pub(crate) async fn chat_completions(
         &self,
         started: Instant,
         content_type: Option<HeaderValue>,
         body: Bytes,
+        drop_usage_chunk: bool,
     ) -> Result<Reply, AppError> {
         let authorization = self
             .authorization
@@ -67,7 +69,13 @@ impl OpenAi {
         }
         // Armed just before the request goes (review change 2).
         let exchange = Exchange::start(Provider::OpenAi, started);
-        call(request, exchange, self.timeouts, Protocol::OpenAi).await
+        call(
+            request,
+            exchange,
+            self.timeouts,
+            Reader::openai(drop_usage_chunk),
+        )
+        .await
     }
 }
 
