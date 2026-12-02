@@ -8,6 +8,7 @@ pub mod config;
 mod error;
 mod routes;
 mod stream;
+pub mod telemetry;
 mod upstream;
 mod usage;
 

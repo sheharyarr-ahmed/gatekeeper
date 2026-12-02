@@ -3,11 +3,8 @@
 use std::io::IsTerminal;
 
 use anyhow::Context;
-use gatekeeper::config::Config;
+use gatekeeper::{config::Config, telemetry::log_filter};
 use tokio::net::TcpListener;
-use tracing_subscriber::EnvFilter;
-
-const DEFAULT_LOG_FILTER: &str = "gatekeeper=info,tower_http=info";
 
 fn main() -> anyhow::Result<()> {
     // `.env` is read before the Tokio runtime starts its worker threads:
@@ -50,12 +47,7 @@ fn load_dotenv() -> anyhow::Result<()> {
 }
 
 fn init_tracing() -> anyhow::Result<()> {
-    let filter = match std::env::var("RUST_LOG") {
-        Ok(directives) => {
-            EnvFilter::try_new(directives).context("RUST_LOG is not a valid log filter")?
-        }
-        Err(_) => EnvFilter::new(DEFAULT_LOG_FILTER),
-    };
+    let filter = log_filter(std::env::var("RUST_LOG").ok().as_deref())?;
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         // Colours in a terminal, plain text when piped to a file or CI log.
