@@ -5,10 +5,10 @@ use std::sync::Arc;
 use axum::{
     body::Bytes,
     extract::{State, rejection::BytesRejection},
-    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+    http::{HeaderMap, header::CONTENT_TYPE},
 };
 
-use super::guard::Guarded;
+use super::{body_or_error, guard::Guarded};
 use crate::{AppState, error::AppError, upstream::Reply};
 
 /// Forwards the body unchanged and answers with the upstream's status,
@@ -22,12 +22,7 @@ pub(super) async fn chat_completions(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Reply, AppError> {
-    let body = body.map_err(|rejection| match rejection.status() {
-        StatusCode::PAYLOAD_TOO_LARGE => AppError::RequestTooLarge {
-            limit_mib: state.openai_max_body_mib,
-        },
-        _ => AppError::InvalidRequestBody,
-    })?;
+    let body = body_or_error(body, state.openai_max_body_mib)?;
     state
         .openai
         .chat_completions(guarded.started, headers.get(CONTENT_TYPE).cloned(), body)

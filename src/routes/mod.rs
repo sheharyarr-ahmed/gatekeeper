@@ -1,5 +1,6 @@
 //! The HTTP surface: which path goes to which handler, plus request logging.
 
+mod anthropic;
 mod guard;
 mod health;
 mod openai;
@@ -8,7 +9,9 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
+    body::Bytes,
+    extract::{DefaultBodyLimit, rejection::BytesRejection},
+    http::StatusCode,
     routing::{get, post},
 };
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
@@ -20,12 +23,17 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
     // Each provider route takes bodies up to its provider's documented
     // maximum (configurable); the other routes read no body.
     let openai_body_limit = mib_to_bytes(state.openai_max_body_mib);
+    let anthropic_body_limit = mib_to_bytes(state.anthropic_max_body_mib);
     Router::new()
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .route(
             "/openai/v1/chat/completions",
             post(openai::chat_completions).layer(DefaultBodyLimit::max(openai_body_limit)),
+        )
+        .route(
+            "/anthropic/v1/messages",
+            post(anthropic::messages).layer(DefaultBodyLimit::max(anthropic_body_limit)),
         )
         // Must stay below every `.route`: it only reaches routes added before it.
         .method_not_allowed_fallback(method_not_allowed)
@@ -46,6 +54,15 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
                 ),
         )
         .with_state(state)
+}
+
+/// The request body, or the error for one that could not be read: 413 naming
+/// the route's limit when it was too large, 400 otherwise.
+fn body_or_error(body: Result<Bytes, BytesRejection>, limit_mib: u32) -> Result<Bytes, AppError> {
+    body.map_err(|rejection| match rejection.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => AppError::RequestTooLarge { limit_mib },
+        _ => AppError::InvalidRequestBody,
+    })
 }
 
 /// `mib` mebibytes in bytes, saturating where `usize` is too narrow.

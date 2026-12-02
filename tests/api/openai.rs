@@ -3,7 +3,6 @@
 
 use std::{sync::mpsc, time::Duration};
 
-use bytes::Bytes;
 use gatekeeper::config::Config;
 use reqwest::StatusCode;
 use serde_json::json;
@@ -13,8 +12,9 @@ use wiremock::{
 };
 
 use crate::helpers::{
-    Step, TEST_PROVIDER_KEY, TestApp, closed_port, config_with_upstream, json_body,
-    scripted_upstream, test_config, upstream_never_called,
+    BROKEN_CHUNK, LAST_CHUNK, SSE_HEAD, STOPPED, Step, TEST_PROVIDER_KEY, TestApp, WENT_QUIET,
+    assert_next_bytes, body_within_3s, chunk, closed_port, config_with_upstream, json_body,
+    next_chunk, scripted_upstream, test_config, upstream_never_called,
 };
 
 const CHAT: &str = "/openai/v1/chat/completions";
@@ -33,58 +33,12 @@ const EVENT_2: &str = concat!(
 );
 const DONE: &str = "data: [DONE]\n\n";
 
-/// The head of a streamed reply, as OpenAI sends it: chunked, no length.
-const SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ntransfer-encoding: chunked\r\n\r\n";
-/// The chunk that ends a chunked body cleanly.
-const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
-/// A chunk that announces 64 bytes and stops after 12: sent last, it leaves
-/// the gateway inside a chunk when the connection closes.
-const BROKEN_CHUNK: &[u8] = b"40\r\ndata: {\"id\":";
-
-const STOPPED: &str = "the upstream provider stopped before the end of the stream";
-const WENT_QUIET: &str = "the upstream provider went quiet mid-stream";
-
-/// `bytes` as one chunk of a chunked body.
-fn chunk(bytes: impl AsRef<[u8]>) -> Vec<u8> {
-    let bytes = bytes.as_ref();
-    let mut chunk = format!("{:x}\r\n", bytes.len()).into_bytes();
-    chunk.extend_from_slice(bytes);
-    chunk.extend_from_slice(b"\r\n");
-    chunk
-}
-
 /// Settings whose OpenAI upstream follows `steps`, with the made-up key.
 fn scripted_config(steps: Vec<Step>) -> Config {
     let mut config = test_config();
     config.openai_base_url = scripted_upstream(steps);
     config.openai_api_key = Some(TEST_PROVIDER_KEY.into());
     config
-}
-
-/// The next piece of a streamed body, within 3 s; `None` at its end.
-async fn next_chunk(response: &mut reqwest::Response) -> Option<Bytes> {
-    tokio::time::timeout(Duration::from_secs(3), response.chunk())
-        .await
-        .expect("the next piece of the body within 3 s")
-        .expect("read the body")
-}
-
-/// Reads exactly `expected.len()` bytes of a streamed body and checks them.
-async fn assert_next_bytes(response: &mut reqwest::Response, expected: &str) {
-    let mut received = Vec::new();
-    while received.len() < expected.len() {
-        let piece = next_chunk(response).await.expect("more of the body");
-        received.extend_from_slice(&piece);
-    }
-    assert_eq!(String::from_utf8_lossy(&received), expected);
-}
-
-/// The whole body, within 3 s.
-async fn body_within_3s(response: reqwest::Response) -> Bytes {
-    tokio::time::timeout(Duration::from_secs(3), response.bytes())
-        .await
-        .expect("the whole body within 3 s")
-        .expect("read the body")
 }
 
 /// Asserts that `body` is `forwarded`, unchanged, then one Gatekeeper error

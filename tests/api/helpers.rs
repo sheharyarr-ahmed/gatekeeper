@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use gatekeeper::config::Config;
 use tokio::net::TcpListener;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
@@ -18,11 +19,12 @@ pub const START_THE_STACK: &str = "Is the local stack up? Start it with: docker 
 pub const TEST_PROVIDER_KEY: &str = "sk-test-not-a-real-key";
 
 /// Settings for a test gateway: the defaults, which point at the compose
-/// stack, except the OpenAI upstream. That goes to a closed local port, so a
-/// test that forgets its mock can never reach the real provider (Rule 6).
+/// stack, except the upstreams. Both go to a closed local port, so a test
+/// that forgets its mock can never reach a real provider (Rule 6).
 pub fn test_config() -> Config {
     Config {
         openai_base_url: "http://127.0.0.1:9".into(),
+        anthropic_base_url: "http://127.0.0.1:9".into(),
         ..Config::default()
     }
 }
@@ -32,6 +34,15 @@ pub fn config_with_upstream(upstream: &MockServer) -> Config {
     Config {
         openai_base_url: upstream.uri(),
         openai_api_key: Some(TEST_PROVIDER_KEY.into()),
+        ..test_config()
+    }
+}
+
+/// Settings whose Anthropic upstream is `upstream`, with the made-up key.
+pub fn config_with_anthropic_upstream(upstream: &MockServer) -> Config {
+    Config {
+        anthropic_base_url: upstream.uri(),
+        anthropic_api_key: Some(TEST_PROVIDER_KEY.into()),
         ..test_config()
     }
 }
@@ -86,6 +97,54 @@ pub async fn upstream_never_called() -> MockServer {
         .mount(&upstream)
         .await;
     upstream
+}
+
+/// The head of a streamed reply, as both providers send it: chunked, no
+/// length.
+pub const SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ntransfer-encoding: chunked\r\n\r\n";
+/// The chunk that ends a chunked body cleanly.
+pub const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
+/// A chunk that announces 64 bytes and stops after 12: sent last, it leaves
+/// the gateway inside a chunk when the connection closes.
+pub const BROKEN_CHUNK: &[u8] = b"40\r\ndata: {\"id\":";
+
+/// The messages of Gatekeeper's own error events, the same on both routes.
+pub const STOPPED: &str = "the upstream provider stopped before the end of the stream";
+pub const WENT_QUIET: &str = "the upstream provider went quiet mid-stream";
+
+/// `bytes` as one chunk of a chunked body.
+pub fn chunk(bytes: impl AsRef<[u8]>) -> Vec<u8> {
+    let bytes = bytes.as_ref();
+    let mut chunk = format!("{:x}\r\n", bytes.len()).into_bytes();
+    chunk.extend_from_slice(bytes);
+    chunk.extend_from_slice(b"\r\n");
+    chunk
+}
+
+/// The next piece of a streamed body, within 3 s; `None` at its end.
+pub async fn next_chunk(response: &mut reqwest::Response) -> Option<Bytes> {
+    tokio::time::timeout(Duration::from_secs(3), response.chunk())
+        .await
+        .expect("the next piece of the body within 3 s")
+        .expect("read the body")
+}
+
+/// Reads exactly `expected.len()` bytes of a streamed body and checks them.
+pub async fn assert_next_bytes(response: &mut reqwest::Response, expected: &str) {
+    let mut received = Vec::new();
+    while received.len() < expected.len() {
+        let piece = next_chunk(response).await.expect("more of the body");
+        received.extend_from_slice(&piece);
+    }
+    assert_eq!(String::from_utf8_lossy(&received), expected);
+}
+
+/// The whole body, within 3 s.
+pub async fn body_within_3s(response: reqwest::Response) -> Bytes {
+    tokio::time::timeout(Duration::from_secs(3), response.bytes())
+        .await
+        .expect("the whole body within 3 s")
+        .expect("read the body")
 }
 
 /// One step of a scripted upstream's reply.

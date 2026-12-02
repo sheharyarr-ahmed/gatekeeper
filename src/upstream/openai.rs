@@ -2,7 +2,6 @@
 
 use std::time::Instant;
 
-use anyhow::anyhow;
 use axum::{
     body::Bytes,
     http::{
@@ -10,9 +9,9 @@ use axum::{
         header::{AUTHORIZATION, CONTENT_TYPE},
     },
 };
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 
-use super::{Reply, Timeouts, call};
+use super::{Reply, Timeouts, bearer, call, endpoint_url};
 use crate::{
     error::AppError,
     stream::Protocol,
@@ -38,7 +37,9 @@ impl OpenAi {
         Ok(Self {
             client,
             chat_completions_url: chat_completions_url(base_url)?,
-            authorization: api_key.map(bearer).transpose()?,
+            authorization: api_key
+                .map(|key| bearer(key, "GATEKEEPER_OPENAI_API_KEY"))
+                .transpose()?,
             timeouts,
         })
     }
@@ -70,36 +71,13 @@ impl OpenAi {
     }
 }
 
-/// `{base}/v1/chat/completions`, joined as text: `Url::join` would drop a
-/// base path such as `https://proxy.internal/openai`.
+/// `{base}/v1/chat/completions`, keeping any path the base has.
 fn chat_completions_url(base_url: &str) -> anyhow::Result<String> {
-    let url = reqwest::Url::parse(base_url)
-        .ok()
-        .filter(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.has_host()
-                && url.query().is_none()
-                && url.fragment().is_none()
-        })
-        .ok_or_else(|| {
-            anyhow!(
-                "GATEKEEPER_OPENAI_BASE_URL must be an http or https URL without a query or fragment"
-            )
-        })?;
-    Ok(format!(
-        "{}/v1/chat/completions",
-        url.as_str().trim_end_matches('/')
-    ))
-}
-
-/// `Bearer <key>` as a sensitive header value. The error never includes the key.
-fn bearer(key: &SecretString) -> anyhow::Result<HeaderValue> {
-    let mut value =
-        HeaderValue::try_from(format!("Bearer {}", key.expose_secret())).map_err(|_| {
-            anyhow!("GATEKEEPER_OPENAI_API_KEY has characters an HTTP header cannot carry")
-        })?;
-    value.set_sensitive(true);
-    Ok(value)
+    endpoint_url(
+        base_url,
+        "GATEKEEPER_OPENAI_BASE_URL",
+        "/v1/chat/completions",
+    )
 }
 
 #[cfg(test)]
@@ -137,18 +115,5 @@ mod tests {
         ] {
             assert!(chat_completions_url(base).is_err(), "{base:?}");
         }
-    }
-
-    #[test]
-    fn the_authorization_header_never_prints_the_key() {
-        let value = bearer(&"sk-test-hidden".into()).expect("a valid key");
-        assert!(value.is_sensitive());
-        assert!(!format!("{value:?}").contains("sk-test-hidden"));
-    }
-
-    #[test]
-    fn a_key_a_header_cannot_carry_fails_without_printing_it() {
-        let err = bearer(&"sk-test\nhidden".into()).expect_err("a newline is not allowed");
-        assert!(!format!("{err:?}").contains("sk-test"), "{err:?}");
     }
 }

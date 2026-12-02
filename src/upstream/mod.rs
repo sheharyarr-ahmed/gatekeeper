@@ -1,14 +1,17 @@
 //! Calls to the providers: one HTTP client, one connection pool, for all of them.
 
+pub(crate) mod anthropic;
 pub(crate) mod openai;
 
 use std::time::Duration;
 
+use anyhow::anyhow;
 use axum::{
     body::{Body, Bytes},
     http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
+use secrecy::{ExposeSecret, SecretString};
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
@@ -33,6 +36,33 @@ pub(crate) fn http_client() -> reqwest::Result<reqwest::Client> {
         // (and the provider key) go never depends on the machine.
         .no_proxy()
         .build()
+}
+
+/// `{base}{path}`, joined as text: `Url::join` would drop a base path such
+/// as `https://proxy.internal/openai`. `setting` names the variable the base
+/// came from, for the error.
+fn endpoint_url(base_url: &str, setting: &str, path: &str) -> anyhow::Result<String> {
+    let url = reqwest::Url::parse(base_url)
+        .ok()
+        .filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
+        .ok_or_else(|| {
+            anyhow!("{setting} must be an http or https URL without a query or fragment")
+        })?;
+    Ok(format!("{}{path}", url.as_str().trim_end_matches('/')))
+}
+
+/// `Bearer <key>` as a sensitive header value, so its `Debug` prints
+/// "Sensitive". The error names `setting`, never the key.
+fn bearer(key: &SecretString, setting: &str) -> anyhow::Result<HeaderValue> {
+    let mut value = HeaderValue::try_from(format!("Bearer {}", key.expose_secret()))
+        .map_err(|_| anyhow!("{setting} has characters an HTTP header cannot carry"))?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// How long Gatekeeper waits on an upstream after connecting.
@@ -245,5 +275,20 @@ mod tests {
             }
             assert_eq!(is_event_stream(&headers), expected, "{content_type:?}");
         }
+    }
+
+    #[test]
+    fn the_authorization_header_never_prints_the_key() {
+        let value =
+            bearer(&"sk-test-hidden".into(), "GATEKEEPER_OPENAI_API_KEY").expect("a valid key");
+        assert!(value.is_sensitive());
+        assert!(!format!("{value:?}").contains("sk-test-hidden"));
+    }
+
+    #[test]
+    fn a_key_a_header_cannot_carry_fails_without_printing_it() {
+        let err = bearer(&"sk-test\nhidden".into(), "GATEKEEPER_OPENAI_API_KEY")
+            .expect_err("a newline is not allowed");
+        assert!(!format!("{err:?}").contains("sk-test"), "{err:?}");
     }
 }

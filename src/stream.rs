@@ -210,13 +210,6 @@ impl Event {
     }
 
     /// The `event` field. The last one counts, as in the SSE specification.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Anthropic stream reads event names from the next commit"
-        )
-    )]
     pub(crate) fn name(&self) -> Option<&[u8]> {
         self.fields()
             .filter(|(name, _)| *name == b"event")
@@ -286,6 +279,8 @@ fn lines(mut rest: &[u8]) -> impl Iterator<Item = &[u8]> {
 pub(crate) enum Protocol {
     /// Unnamed `data:` events, ending with `data: [DONE]`.
     OpenAi,
+    /// Named events, ending with `message_stop`.
+    Anthropic,
 }
 
 /// Why Gatekeeper ends a stream with its own error event.
@@ -303,17 +298,22 @@ impl Protocol {
         match self {
             // The OpenAI SDK stops at data that starts with "[DONE]".
             Self::OpenAi => event.data().is_some_and(|data| data.starts_with(b"[DONE]")),
+            // The last event of an Anthropic message stream.
+            Self::Anthropic => event.name().is_some_and(|name| name == b"message_stop"),
         }
     }
 
     /// True for an error event the provider sent itself.
     fn is_error(self, event: &Event) -> bool {
         match self {
-            // As the OpenAI SDK reads it: a JSON object with an `error` set.
+            // A JSON object with a non-null `error`: the shape of OpenAI's
+            // own error events, which its SDK raises.
             Self::OpenAi => event.data().is_some_and(|data| {
                 serde_json::from_slice::<serde_json::Value>(&data)
                     .is_ok_and(|json| json.get("error").is_some_and(|error| !error.is_null()))
             }),
+            // The Anthropic SDK raises any event named `error`.
+            Self::Anthropic => event.name().is_some_and(|name| name == b"error"),
         }
     }
 
@@ -332,6 +332,11 @@ impl Protocol {
         let error = json!({ "type": kind, "message": message });
         match self {
             Self::OpenAi => Bytes::from(format!("data: {}\n\n", json!({ "error": error }))),
+            // Anthropic's documented shape for an error mid-stream.
+            Self::Anthropic => Bytes::from(format!(
+                "event: error\ndata: {}\n\n",
+                json!({ "type": "error", "error": error })
+            )),
         }
     }
 }

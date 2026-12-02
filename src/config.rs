@@ -32,6 +32,18 @@ pub struct Config {
     /// into numbers, and a type error would print the value.
     #[serde(skip)]
     pub openai_api_key: Option<SecretString>,
+    /// `GATEKEEPER_ANTHROPIC_BASE_URL`: where Anthropic calls go. Tests point
+    /// it at a wiremock server.
+    pub anthropic_base_url: String,
+    /// `GATEKEEPER_ANTHROPIC_API_KEY`, read like the OpenAI key. Unset or
+    /// blank means the Anthropic route answers 503 `provider_not_configured`.
+    #[serde(skip)]
+    pub anthropic_api_key: Option<SecretString>,
+    /// `GATEKEEPER_ANTHROPIC_WORKSPACE_ID`: sent as `anthropic-workspace-id`
+    /// when set. Only an organization-scoped key needs it. Read like the keys,
+    /// as an opaque string where blank means unset.
+    #[serde(skip)]
+    pub anthropic_workspace_id: Option<String>,
     /// `GATEKEEPER_UPSTREAM_FIRST_BYTE_TIMEOUT_SECS`: from sending a request
     /// to the first bytes of the reply's body. For a whole reply that is in
     /// effect the whole reply, which providers send in one piece.
@@ -52,6 +64,10 @@ pub struct Config {
     /// request"; counted in MiB, Gatekeeper never refuses a body OpenAI takes.
     #[serde(deserialize_with = "at_least_one")]
     pub openai_max_body_mib: u32,
+    /// `GATEKEEPER_ANTHROPIC_MAX_BODY_MIB`: the same for the Anthropic route.
+    /// Anthropic documents 128 MB for the Messages API.
+    #[serde(deserialize_with = "at_least_one")]
+    pub anthropic_max_body_mib: u32,
 }
 
 impl Default for Config {
@@ -62,6 +78,9 @@ impl Default for Config {
             redis_url: "redis://127.0.0.1:6379".into(),
             openai_base_url: "https://api.openai.com".into(),
             openai_api_key: None,
+            anthropic_base_url: "https://api.anthropic.com".into(),
+            anthropic_api_key: None,
+            anthropic_workspace_id: None,
             // The official OpenAI and Anthropic Python SDKs wait 600 s for
             // each read (httpx's read timeout is a wait between chunks) and
             // never cap the whole exchange. Matching them, Gatekeeper never
@@ -69,6 +88,7 @@ impl Default for Config {
             upstream_first_byte_timeout: Duration::from_secs(600),
             upstream_idle_timeout: Duration::from_secs(600),
             openai_max_body_mib: 512,
+            anthropic_max_body_mib: 128,
         }
     }
 }
@@ -80,29 +100,32 @@ impl Config {
         let mut config: Self = Figment::new()
             .merge(Env::raw().only(&["DATABASE_URL", "REDIS_URL"]))
             // One name per setting (GATEKEEPER_DATABASE_URL is not a second
-            // one), and the provider key never passes through figment.
+            // one), and the provider keys never pass through figment.
             .merge(Env::prefixed("GATEKEEPER_").ignore(&[
                 "DATABASE_URL",
                 "REDIS_URL",
                 "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_WORKSPACE_ID",
             ]))
             .extract()?;
-        config.openai_api_key = openai_api_key()?;
+        config.openai_api_key = opaque_env("GATEKEEPER_OPENAI_API_KEY")?.map(SecretString::from);
+        config.anthropic_api_key =
+            opaque_env("GATEKEEPER_ANTHROPIC_API_KEY")?.map(SecretString::from);
+        config.anthropic_workspace_id = opaque_env("GATEKEEPER_ANTHROPIC_WORKSPACE_ID")?;
         Ok(config)
     }
 }
 
-/// `GATEKEEPER_OPENAI_API_KEY` as an opaque string; blank counts as unset.
-/// No error from here includes the value.
-fn openai_api_key() -> anyhow::Result<Option<SecretString>> {
-    match env::var("GATEKEEPER_OPENAI_API_KEY") {
-        Ok(key) if key.trim().is_empty() => Ok(None),
-        Ok(key) => Ok(Some(key.into())),
+/// The variable `name` as an opaque string; blank counts as unset. No error
+/// from here includes the value.
+fn opaque_env(name: &str) -> anyhow::Result<Option<String>> {
+    match env::var(name) {
+        Ok(value) if value.trim().is_empty() => Ok(None),
+        Ok(value) => Ok(Some(value)),
         Err(env::VarError::NotPresent) => Ok(None),
         // `VarError`'s own message would print the raw value.
-        Err(env::VarError::NotUnicode(_)) => {
-            bail!("GATEKEEPER_OPENAI_API_KEY is not valid UTF-8")
-        }
+        Err(env::VarError::NotUnicode(_)) => bail!("{name} is not valid UTF-8"),
     }
 }
 
@@ -144,6 +167,9 @@ mod tests {
             assert_eq!(config.redis_url.expose_secret(), "redis://127.0.0.1:6379");
             assert_eq!(config.openai_base_url, "https://api.openai.com");
             assert!(config.openai_api_key.is_none());
+            assert_eq!(config.anthropic_base_url, "https://api.anthropic.com");
+            assert!(config.anthropic_api_key.is_none());
+            assert!(config.anthropic_workspace_id.is_none());
             assert_eq!(config.upstream_first_byte_timeout, Duration::from_secs(600));
             assert_eq!(config.upstream_idle_timeout, Duration::from_secs(600));
             Ok(())
@@ -217,6 +243,28 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_key_and_workspace_id_are_opaque_and_blank_means_unset() {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            // Through figment both would become numbers.
+            jail.set_env("GATEKEEPER_ANTHROPIC_API_KEY", "12345");
+            jail.set_env("GATEKEEPER_ANTHROPIC_WORKSPACE_ID", "67890");
+            let config = Config::load().expect("config loads");
+            let key = config.anthropic_api_key.expect("the key is set");
+            assert_eq!(key.expose_secret(), "12345");
+            assert_eq!(config.anthropic_workspace_id.as_deref(), Some("67890"));
+            for blank in ["", "   "] {
+                jail.set_env("GATEKEEPER_ANTHROPIC_API_KEY", blank);
+                jail.set_env("GATEKEEPER_ANTHROPIC_WORKSPACE_ID", blank);
+                let config = Config::load().expect("config loads");
+                assert!(config.anthropic_api_key.is_none(), "{blank:?}");
+                assert!(config.anthropic_workspace_id.is_none(), "{blank:?}");
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
     fn first_byte_and_idle_timeouts_come_in_whole_seconds_and_reject_zero() {
         Jail::expect_with(|jail| {
             jail.clear_env();
@@ -245,6 +293,7 @@ mod tests {
             jail.clear_env();
             let config = Config::load().expect("defaults load");
             assert_eq!(config.openai_max_body_mib, 512);
+            assert_eq!(config.anthropic_max_body_mib, 128);
             Ok(())
         });
     }
@@ -258,6 +307,12 @@ mod tests {
             assert_eq!(config.openai_max_body_mib, 1);
             jail.set_env("GATEKEEPER_OPENAI_MAX_BODY_MIB", "0");
             assert!(Config::load().is_err());
+            jail.set_env("GATEKEEPER_OPENAI_MAX_BODY_MIB", "1");
+            jail.set_env("GATEKEEPER_ANTHROPIC_MAX_BODY_MIB", "2");
+            let config = Config::load().expect("config loads");
+            assert_eq!(config.anthropic_max_body_mib, 2);
+            jail.set_env("GATEKEEPER_ANTHROPIC_MAX_BODY_MIB", "0");
+            assert!(Config::load().is_err());
             Ok(())
         });
     }
@@ -266,10 +321,12 @@ mod tests {
     fn debug_output_hides_secrets() {
         let config = Config {
             openai_api_key: Some("sk-test-hidden".into()),
+            anthropic_api_key: Some("sk-ant-test-hidden".into()),
             ..Config::default()
         };
         let printed = format!("{config:?}");
         assert!(!printed.contains("sk-test-hidden"), "{printed}");
+        assert!(!printed.contains("sk-ant-test-hidden"), "{printed}");
         assert!(!printed.contains("gatekeeper:gatekeeper"), "{printed}");
         assert!(!printed.contains("redis://"), "{printed}");
     }

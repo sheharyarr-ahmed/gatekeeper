@@ -1,0 +1,30 @@
+//! `POST /anthropic/v1/messages`: Anthropic's own route, passed through.
+
+use std::sync::Arc;
+
+use axum::{
+    body::Bytes,
+    extract::{State, rejection::BytesRejection},
+    http::HeaderMap,
+};
+
+use super::{body_or_error, guard::Guarded};
+use crate::{AppState, error::AppError, upstream::Reply};
+
+/// Forwards the body unchanged, with the headers `upstream::anthropic`
+/// allows, and answers as the OpenAI route does: the upstream's status,
+/// `content-type` and body, a stream passed on event by event. `Guarded`
+/// runs first: a foreign Host or a non-JSON body is refused before the body
+/// is read.
+pub(super) async fn messages(
+    guarded: Guarded,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Reply, AppError> {
+    let body = body_or_error(body, state.anthropic_max_body_mib)?;
+    state
+        .anthropic
+        .messages(guarded.started, &headers, body)
+        .await
+}

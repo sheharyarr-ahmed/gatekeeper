@@ -20,7 +20,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 
 use crate::{
     config::Config,
-    upstream::{Timeouts, openai::OpenAi},
+    upstream::{Timeouts, anthropic::Anthropic, openai::OpenAi},
 };
 
 /// How long `/readyz` waits for each dependency.
@@ -38,6 +38,9 @@ pub(crate) struct AppState {
     pub(crate) listen_port: u16,
     /// The OpenAI route's body limit, in MiB, for its 413 message.
     pub(crate) openai_max_body_mib: u32,
+    pub(crate) anthropic: Anthropic,
+    /// The Anthropic route's body limit, in MiB, for its 413 message.
+    pub(crate) anthropic_max_body_mib: u32,
 }
 
 impl AppState {
@@ -55,9 +58,17 @@ impl AppState {
             first_byte: config.upstream_first_byte_timeout,
             idle: config.upstream_idle_timeout,
         };
+        // One client for both providers: clones share its connection pool.
         let openai = OpenAi::new(
             &config.openai_base_url,
             config.openai_api_key.as_ref(),
+            client.clone(),
+            timeouts,
+        )?;
+        let anthropic = Anthropic::new(
+            &config.anthropic_base_url,
+            config.anthropic_api_key.as_ref(),
+            config.anthropic_workspace_id.as_deref(),
             client,
             timeouts,
         )?;
@@ -67,6 +78,8 @@ impl AppState {
             openai,
             listen_port: config.listen_addr.port(),
             openai_max_body_mib: config.openai_max_body_mib,
+            anthropic,
+            anthropic_max_body_mib: config.anthropic_max_body_mib,
         })
     }
 }
