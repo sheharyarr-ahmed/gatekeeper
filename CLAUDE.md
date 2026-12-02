@@ -32,6 +32,8 @@ A Rust gateway in front of the OpenAI and Anthropic APIs: streaming passthrough,
 
 **Long runs:** keep the checklist in `.runs/<run>/TASKS.md` (git-ignored). Tick items as they finish. It is scratch, not a fifth document.
 
+**A new session can start at any time:** for the next task, or when a session's context has grown long. It picks up from STATE.md, SLICE.md and the latest run REPORT, so keep those current before stopping.
+
 **Before merging a lane:** review its diff against main. List only problems that would block the merge, each with file, line, why it is wrong, and how to show it fails.
 
 ## The four documents
