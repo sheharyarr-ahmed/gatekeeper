@@ -1,5 +1,6 @@
 //! The HTTP surface: which path goes to which handler, plus request logging.
 
+mod guard;
 mod health;
 mod openai;
 

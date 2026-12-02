@@ -9,11 +9,15 @@ use axum::{
     response::Response,
 };
 
+use super::guard::Guarded;
 use crate::{AppState, error::AppError};
 
 /// Forwards the body unchanged and answers with the upstream's status,
 /// `content-type` and body. Gatekeeper's own errors use the JSON envelope.
+/// `Guarded` runs first: a foreign Host or a non-JSON body is refused before
+/// the body is read.
 pub(super) async fn chat_completions(
+    _guarded: Guarded,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,

@@ -2,6 +2,7 @@
 //! One test binary (this file plus its modules), so Cargo links once.
 
 mod errors;
+mod guard;
 mod health;
 mod helpers;
 mod openai;

@@ -28,6 +28,9 @@ pub(crate) struct AppState {
     pub(crate) db: PgPool,
     pub(crate) redis: redis::Client,
     pub(crate) openai: OpenAi,
+    /// The port the gateway serves on: the Host guard accepts only this one
+    /// (O13).
+    pub(crate) listen_port: u16,
 }
 
 impl AppState {
@@ -47,7 +50,12 @@ impl AppState {
             config.openai_api_key.as_ref(),
             client,
         )?;
-        Ok(Self { db, redis, openai })
+        Ok(Self {
+            db,
+            redis,
+            openai,
+            listen_port: config.listen_addr.port(),
+        })
     }
 }
 

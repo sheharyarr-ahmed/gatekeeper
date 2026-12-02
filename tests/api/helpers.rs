@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use gatekeeper::config::Config;
 use tokio::net::TcpListener;
-use wiremock::MockServer;
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
 /// Appended to assertions that need the local stack, so a red test says how
 /// to fix it instead of skipping (S0 plan, answer 4).
@@ -41,14 +41,17 @@ impl TestApp {
         Self::spawn_with(test_config()).await
     }
 
-    pub async fn spawn_with(config: Config) -> Self {
-        let app = gatekeeper::app(config).expect("the test settings build a gateway");
+    pub async fn spawn_with(mut config: Config) -> Self {
         // Bound before the server task starts, so requests queue on the
-        // socket instead of racing the startup.
+        // socket instead of racing the startup. Bound before the gateway is
+        // built too, so it knows its real port: the Host guard accepts only
+        // that one.
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind a free local port");
         let addr = listener.local_addr().expect("read the bound address");
+        config.listen_addr = addr;
+        let app = gatekeeper::app(config).expect("the test settings build a gateway");
         tokio::spawn(async move {
             axum::serve(listener, app)
                 .await
@@ -65,6 +68,18 @@ impl TestApp {
     pub fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.addr)
     }
+}
+
+/// An upstream that must not be called. wiremock checks `expect(0)` when it
+/// drops at the end of the test.
+pub async fn upstream_never_called() -> MockServer {
+    let upstream = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+    upstream
 }
 
 /// A local port with nothing listening on it: bound to get a free number,

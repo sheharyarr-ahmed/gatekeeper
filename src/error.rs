@@ -20,12 +20,18 @@ pub enum AppError {
     StreamingNotSupported,
     #[error("the request body could not be read")]
     InvalidRequestBody,
+    #[error(
+        "this gateway only answers requests addressed to localhost, 127.0.0.1 or [::1] on its own port"
+    )]
+    HostNotAllowed,
     #[error("no route matches this path")]
     NotFound,
     #[error("this path does not accept that method")]
     MethodNotAllowed,
     #[error("the request body is larger than {} MiB", BODY_LIMIT_BYTES / (1024 * 1024))]
     RequestTooLarge,
+    #[error("the request content-type must be application/json")]
+    UnsupportedMediaType,
     #[error("the upstream provider could not be reached")]
     UpstreamUnavailable,
     #[error("the upstream provider rejected this gateway's API key")]
@@ -43,9 +49,11 @@ impl AppError {
     fn status(&self) -> StatusCode {
         match self {
             Self::StreamingNotSupported | Self::InvalidRequestBody => StatusCode::BAD_REQUEST,
+            Self::HostNotAllowed => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::UpstreamUnavailable | Self::UpstreamAuthFailed => StatusCode::BAD_GATEWAY,
             Self::ProviderNotConfigured | Self::NotReady(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
@@ -57,9 +65,11 @@ impl AppError {
         match self {
             Self::StreamingNotSupported => "streaming_not_supported",
             Self::InvalidRequestBody => "invalid_request_body",
+            Self::HostNotAllowed => "host_not_allowed",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
             Self::RequestTooLarge => "request_too_large",
+            Self::UnsupportedMediaType => "unsupported_media_type",
             Self::UpstreamUnavailable => "upstream_unavailable",
             Self::UpstreamAuthFailed => "upstream_auth_failed",
             Self::ProviderNotConfigured => "provider_not_configured",
@@ -111,6 +121,11 @@ mod tests {
                 StatusCode::BAD_REQUEST,
                 "invalid_request_body",
             ),
+            (
+                AppError::HostNotAllowed,
+                StatusCode::FORBIDDEN,
+                "host_not_allowed",
+            ),
             (AppError::NotFound, StatusCode::NOT_FOUND, "not_found"),
             (
                 AppError::MethodNotAllowed,
@@ -121,6 +136,11 @@ mod tests {
                 AppError::RequestTooLarge,
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request_too_large",
+            ),
+            (
+                AppError::UnsupportedMediaType,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
             ),
             (
                 AppError::UpstreamUnavailable,

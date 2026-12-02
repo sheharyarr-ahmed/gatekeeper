@@ -22,13 +22,17 @@ fn main() -> anyhow::Result<()> {
 /// multi-threaded Tokio runtime and blocks on the body until it returns.
 #[tokio::main]
 async fn run() -> anyhow::Result<()> {
-    let config = Config::load().context("invalid configuration")?;
+    let mut config = Config::load().context("invalid configuration")?;
     let addr = config.listen_addr;
-    let app = gatekeeper::app(config).context("could not build the gateway")?;
+    // Bound before the gateway is built, so it knows the port it really
+    // serves on (port 0 picks one): the Host guard accepts only that port.
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("could not listen on {addr}"))?;
-    tracing::info!(addr = %listener.local_addr()?, "listening");
+    let bound = listener.local_addr()?;
+    config.listen_addr = bound;
+    let app = gatekeeper::app(config).context("could not build the gateway")?;
+    tracing::info!(addr = %bound, "listening");
     axum::serve(listener, app).await.context("server error")
 }
 

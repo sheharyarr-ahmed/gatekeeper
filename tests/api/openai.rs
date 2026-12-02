@@ -11,27 +11,16 @@ use std::{
 use reqwest::StatusCode;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{any, body_bytes, header, method, path},
+    matchers::{body_bytes, header, method, path},
 };
 
 use crate::helpers::{
     TEST_PROVIDER_KEY, TestApp, closed_port, config_with_upstream, json_body, test_config,
+    upstream_never_called,
 };
 
 const CHAT: &str = "/openai/v1/chat/completions";
 const REQUEST: &str = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Say hi"}]}"#;
-
-/// An upstream that must not be called. wiremock checks `expect(0)` when it
-/// drops at the end of the test.
-async fn upstream_never_called() -> MockServer {
-    let upstream = MockServer::start().await;
-    Mock::given(any())
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
-        .mount(&upstream)
-        .await;
-    upstream
-}
 
 /// A provider that sends stream headers at once, then holds the body for ten
 /// seconds: a gateway that reads the reply would wait that long. wiremock
