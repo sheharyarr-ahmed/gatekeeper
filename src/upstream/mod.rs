@@ -196,6 +196,7 @@ async fn answer(
     }
     let content_type = response.headers().get(CONTENT_TYPE).cloned();
     if is_event_stream(response.headers()) {
+        exchange.set_streamed();
         let mut body = Box::new(Forward::new(response, reader, timeouts.idle));
         body.first_event(first_byte_deadline).await?;
         Ok(Reply::Stream {

@@ -34,6 +34,12 @@ jobs:
       - name: Cache the build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # make check ends with sqlx-cli's migrate and prepare --check. The cache
+      # above keeps ~/.cargo/bin, so a later run finds it installed and skips
+      # the build.
+      - name: Install sqlx-cli 0.9.1
+        run: cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features postgres
+
       - name: Start Postgres and Redis
         run: docker compose -f deploy/docker-compose.yml up -d --wait
 

@@ -17,10 +17,10 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate"] }
 thiserror = "2.0.21"
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
 tower-http = { version = "0.7.1", features = ["trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

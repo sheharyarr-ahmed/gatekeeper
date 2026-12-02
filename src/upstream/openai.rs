@@ -2,19 +2,16 @@
 
 use std::time::Instant;
 
-use axum::{
-    body::Bytes,
-    http::{
-        HeaderValue,
-        header::{AUTHORIZATION, CONTENT_TYPE},
-    },
+use axum::http::{
+    HeaderValue,
+    header::{AUTHORIZATION, CONTENT_TYPE},
 };
 use secrecy::SecretString;
 
 use super::{Reply, Timeouts, bearer, call, endpoint_url};
 use crate::{
     error::AppError,
-    usage::{Exchange, Provider, Reader},
+    usage::{Exchange, Provider, Reader, openai::Prepared, writer::Sink},
 };
 
 pub(crate) struct OpenAi {
@@ -24,6 +21,8 @@ pub(crate) struct OpenAi {
     /// "Sensitive". `None` when no key is configured.
     authorization: Option<HeaderValue>,
     timeouts: Timeouts,
+    /// Where each exchange's usage record goes.
+    usage: Sink,
 }
 
 impl OpenAi {
@@ -32,6 +31,7 @@ impl OpenAi {
         api_key: Option<&SecretString>,
         client: reqwest::Client,
         timeouts: Timeouts,
+        usage: Sink,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             client,
@@ -40,6 +40,7 @@ impl OpenAi {
                 .map(|key| bearer(key, "GATEKEEPER_OPENAI_API_KEY"))
                 .transpose()?,
             timeouts,
+            usage,
         })
     }
 
@@ -52,8 +53,7 @@ impl OpenAi {
         &self,
         started: Instant,
         content_type: Option<HeaderValue>,
-        body: Bytes,
-        drop_usage_chunk: bool,
+        prepared: Prepared,
     ) -> Result<Reply, AppError> {
         let authorization = self
             .authorization
@@ -63,17 +63,22 @@ impl OpenAi {
             .client
             .post(&self.chat_completions_url)
             .header(AUTHORIZATION, authorization)
-            .body(body);
+            .body(prepared.body);
         if let Some(content_type) = content_type {
             request = request.header(CONTENT_TYPE, content_type);
         }
         // Armed just before the request goes (review change 2).
-        let exchange = Exchange::start(Provider::OpenAi, started);
+        let exchange = Exchange::start(
+            Provider::OpenAi,
+            started,
+            prepared.facts,
+            self.usage.clone(),
+        );
         call(
             request,
             exchange,
             self.timeouts,
-            Reader::openai(drop_usage_chunk),
+            Reader::openai(prepared.drop_usage_chunk),
         )
         .await
     }

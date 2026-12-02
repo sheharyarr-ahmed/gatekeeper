@@ -22,7 +22,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use crate::{
     config::Config,
     upstream::{Timeouts, anthropic::Anthropic, openai::OpenAi},
-    usage::prices::Prices,
+    usage::{prices::Prices, writer},
 };
 
 /// How long `/readyz` waits for each dependency.
@@ -43,12 +43,6 @@ pub(crate) struct AppState {
     pub(crate) anthropic: Anthropic,
     /// The Anthropic route's body limit, in MiB, for its 413 message.
     pub(crate) anthropic_max_body_mib: u32,
-    /// The dated price table, loaded at startup.
-    #[expect(
-        dead_code,
-        reason = "the usage rows read the prices from a later commit"
-    )]
-    pub(crate) prices: Prices,
 }
 
 impl AppState {
@@ -62,6 +56,9 @@ impl AppState {
         let redis = redis::Client::open(config.redis_url.expose_secret())
             .context("REDIS_URL is not a valid Redis URL")?;
         let prices = Prices::load(&config.prices_file)?;
+        // The usage writer owns the price table and prices each row off the
+        // response path; both upstream clients feed it.
+        let usage = writer::start(db.clone(), prices);
         let client = upstream::http_client().context("could not build the upstream HTTP client")?;
         let timeouts = Timeouts {
             first_byte: config.upstream_first_byte_timeout,
@@ -73,6 +70,7 @@ impl AppState {
             config.openai_api_key.as_ref(),
             client.clone(),
             timeouts,
+            usage.clone(),
         )?;
         let anthropic = Anthropic::new(
             &config.anthropic_base_url,
@@ -80,6 +78,7 @@ impl AppState {
             config.anthropic_workspace_id.as_deref(),
             client,
             timeouts,
+            usage,
         )?;
         Ok(Self {
             db,
@@ -89,14 +88,16 @@ impl AppState {
             openai_max_body_mib: config.openai_max_body_mib,
             anthropic,
             anthropic_max_body_mib: config.anthropic_max_body_mib,
-            prices,
         })
     }
 }
 
 /// Builds the gateway: shared state plus routes. Fails only on a malformed
-/// setting. Postgres and Redis are not contacted until a request needs them,
-/// so the gateway starts while they are down and `/readyz` says so.
+/// setting or price table. Call it on a Tokio runtime: it starts the usage
+/// writer, which migrates Postgres in the background and retries until
+/// Postgres answers. Nothing else contacts Postgres or Redis until a request
+/// needs them, so the gateway starts while they are down and `/readyz` says
+/// so.
 pub fn app(config: Config) -> anyhow::Result<Router> {
     let state = AppState::new(config)?;
     Ok(routes::router(Arc::new(state)))

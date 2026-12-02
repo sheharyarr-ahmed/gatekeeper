@@ -15,7 +15,7 @@ use secrecy::SecretString;
 use super::{Reply, Timeouts, bearer, call, endpoint_url};
 use crate::{
     error::AppError,
-    usage::{Exchange, Provider, Reader},
+    usage::{Exchange, Provider, Reader, RequestFacts, writer::Sink},
 };
 
 const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
@@ -33,6 +33,8 @@ pub(crate) struct Anthropic {
     /// the workspace, never the client.
     workspace_id: Option<HeaderValue>,
     timeouts: Timeouts,
+    /// Where each exchange's usage record goes.
+    usage: Sink,
 }
 
 impl Anthropic {
@@ -42,6 +44,7 @@ impl Anthropic {
         workspace_id: Option<&str>,
         client: reqwest::Client,
         timeouts: Timeouts,
+        usage: Sink,
     ) -> anyhow::Result<Self> {
         let workspace_id = workspace_id
             .map(|id| {
@@ -60,6 +63,7 @@ impl Anthropic {
                 .transpose()?,
             workspace_id,
             timeouts,
+            usage,
         })
     }
 
@@ -74,6 +78,7 @@ impl Anthropic {
         started: Instant,
         headers: &HeaderMap,
         body: Bytes,
+        facts: RequestFacts,
     ) -> Result<Reply, AppError> {
         let authorization = self
             .authorization
@@ -98,7 +103,7 @@ impl Anthropic {
             request = request.header(ANTHROPIC_WORKSPACE_ID, workspace_id.clone());
         }
         // Armed just before the request goes (review change 2).
-        let exchange = Exchange::start(Provider::Anthropic, started);
+        let exchange = Exchange::start(Provider::Anthropic, started, facts, self.usage.clone());
         call(request, exchange, self.timeouts, Reader::anthropic()).await
     }
 }
@@ -108,6 +113,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::usage::writer::test_sink;
 
     fn anthropic(base_url: &str, workspace_id: Option<&str>) -> anyhow::Result<Anthropic> {
         let timeouts = Timeouts {
@@ -120,6 +126,7 @@ mod tests {
             workspace_id,
             reqwest::Client::new(),
             timeouts,
+            test_sink().0,
         )
     }
 

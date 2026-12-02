@@ -4,14 +4,53 @@
 use std::time::Instant;
 
 use axum::body::Bytes;
-use serde::{
-    Deserialize, Deserializer,
-    de::{IgnoredAny, MapAccess, Visitor},
-};
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
-use super::Usage;
+use super::{Members, RequestFacts, Surcharge, Usage, Word};
 use crate::stream::Event;
+
+/// A chat completions request as Gatekeeper sends it.
+pub(crate) struct Prepared {
+    /// The body to send: the client's, or the client's edited to ask for
+    /// usage.
+    pub(crate) body: Bytes,
+    /// Gatekeeper asked for usage the client did not, so the usage chunk is
+    /// Gatekeeper's own and the client never sees it.
+    pub(crate) drop_usage_chunk: bool,
+    /// What the request says that its row needs.
+    pub(crate) facts: RequestFacts,
+}
+
+/// Reads a chat completions body once, for the model it names and for
+/// whether it must be asked for usage. A body this cannot read goes as sent,
+/// for OpenAI to judge.
+pub(crate) fn prepare(body: Bytes) -> Prepared {
+    let Some(members) = Members::parse(&body) else {
+        return Prepared {
+            body,
+            drop_usage_chunk: false,
+            facts: RequestFacts::default(),
+        };
+    };
+    let facts = RequestFacts {
+        model: members.model(),
+        surcharge: None,
+        readable: true,
+    };
+    match ask_for_usage_in(&members, body.len()) {
+        Some(edited) => Prepared {
+            body: edited,
+            drop_usage_chunk: true,
+            facts,
+        },
+        None => Prepared {
+            body,
+            drop_usage_chunk: false,
+            facts,
+        },
+    }
+}
 
 /// The body to send upstream when Gatekeeper must change it (S1 answer 3): a
 /// request for a stream that does not ask for usage gets
@@ -24,8 +63,7 @@ use crate::stream::Event;
 /// last. Every other member's value is copied as the client wrote it, never
 /// re-encoded, so numbers, strings and escapes reach OpenAI unchanged; only
 /// the whitespace between top-level members is dropped.
-pub(crate) fn ask_for_usage(body: &[u8]) -> Option<Bytes> {
-    let members = Members::parse(body)?;
+fn ask_for_usage_in(members: &Members<'_>, body_len: usize) -> Option<Bytes> {
     if !members.asks_for_stream() {
         return None;
     }
@@ -56,7 +94,7 @@ pub(crate) fn ask_for_usage(body: &[u8]) -> Option<Bytes> {
     )?;
     let options = std::str::from_utf8(&options).ok()?;
     let body = write_object(
-        body.len() + options.len() + 20,
+        body_len + options.len() + 20,
         members
             .0
             .iter()
@@ -86,27 +124,7 @@ fn write_object<'a>(
     Some(object)
 }
 
-/// A JSON object's members in order, repeated names kept, each value the
-/// raw text the client sent. serde_json checks the whole object while
-/// reading it, but copies no value.
-struct Members<'a>(Vec<(String, &'a RawValue)>);
-
-impl<'a> Members<'a> {
-    /// `None` unless `json` is one JSON object serde_json can read.
-    fn parse(json: &'a [u8]) -> Option<Self> {
-        serde_json::from_slice(json).ok()
-    }
-
-    /// The value of the last member called `name`: with a repeated name the
-    /// last one wins, as in Python's and Go's JSON parsers.
-    fn last(&self, name: &str) -> Option<&'a RawValue> {
-        self.0
-            .iter()
-            .rev()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| *value)
-    }
-
+impl Members<'_> {
     /// The top-level `stream` is `true`. Anything else (no `stream`, `false`,
     /// `"true"`) is for the provider to judge. Whether a reply is streamed
     /// follows the reply's content-type, not this flag, so a body serde_json
@@ -119,30 +137,6 @@ impl<'a> Members<'a> {
     }
 }
 
-impl<'de> Deserialize<'de> for Members<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct MembersVisitor;
-
-        impl<'de> Visitor<'de> for MembersVisitor {
-            type Value = Members<'de>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut members = Vec::new();
-                while let Some(member) = map.next_entry()? {
-                    members.push(member);
-                }
-                Ok(Members(members))
-            }
-        }
-
-        deserializer.deserialize_map(MembersVisitor)
-    }
-}
-
 /// The parts of a chat completion, or of one chunk of a streamed one, that
 /// usage needs. serde skips everything else without keeping it.
 #[derive(Deserialize)]
@@ -151,6 +145,9 @@ struct Completion<'a> {
     model: Option<String>,
     /// `null` on every chunk but the usage chunk.
     usage: Option<Counts>,
+    /// The tier that served the reply; each chunk of a stream names it too
+    /// (O1).
+    service_tier: Option<Word>,
     #[serde(borrow)]
     choices: Option<Vec<Choice<'a>>>,
 }
@@ -209,6 +206,16 @@ impl Completion<'_> {
     fn record(self, usage: &mut Usage) {
         usage.response_id = usage.response_id.take().or(self.id);
         usage.model = usage.model.take().or(self.model);
+        // A tier other than the standard one sticks, so one chunk served on
+        // another tier marks the whole reply. A tier that is not a string
+        // says nothing.
+        match self.service_tier.and_then(|tier| tier.0) {
+            Some(tier) if tier == "default" => usage.standard_tier = true,
+            Some(_) => {
+                usage.surcharge.get_or_insert(Surcharge::ServiceTier);
+            }
+            None => {}
+        }
         if let Some(counts) = self.usage {
             let details = counts.prompt_tokens_details;
             usage.input_tokens = counts.prompt_tokens;
@@ -254,6 +261,13 @@ pub(crate) fn read_event(event: &Event, usage: &mut Usage) -> Result<bool, serde
 #[cfg(test)]
 fn asks_for_stream(body: &[u8]) -> bool {
     Members::parse(body).is_some_and(|members| members.asks_for_stream())
+}
+
+/// The edit on its own, for its tests: the body as `prepare` sends it when it
+/// asks for usage, `None` when it goes as sent.
+#[cfg(test)]
+fn ask_for_usage(body: &[u8]) -> Option<Bytes> {
+    ask_for_usage_in(&Members::parse(body)?, body.len())
 }
 
 #[cfg(test)]
@@ -433,6 +447,9 @@ mod tests {
                     cache_read_input_tokens: Some(4),
                     cache_write_input_tokens: Some(2),
                     first_output: None,
+                    standard_tier: false,
+                    surcharge: None,
+                    cache_writes_by_lifetime: None,
                 }
             );
         }
@@ -541,7 +558,87 @@ mod tests {
                 cache_read_input_tokens: Some(8),
                 cache_write_input_tokens: Some(3),
                 first_output: None,
+                // The reply names the standard tier.
+                standard_tier: true,
+                surcharge: None,
+                cache_writes_by_lifetime: None,
             }
+        );
+    }
+
+    #[test]
+    fn prepare_reads_the_model_and_asks_for_usage_in_one_parse() {
+        let prepared = prepare(Bytes::from_static(
+            br#"{"model":"gpt-6-luna","stream":true,"messages":[]}"#,
+        ));
+        assert_eq!(
+            String::from_utf8_lossy(&prepared.body),
+            r#"{"model":"gpt-6-luna","stream":true,"messages":[],"stream_options":{"include_usage":true}}"#
+        );
+        assert!(prepared.drop_usage_chunk);
+        assert_eq!(
+            prepared.facts,
+            RequestFacts {
+                model: Some("gpt-6-luna".into()),
+                surcharge: None,
+                readable: true,
+            }
+        );
+        let whole = br#"{"model":"gpt-6-luna","messages":[]}"#;
+        let prepared = prepare(Bytes::from_static(whole));
+        assert_eq!(&prepared.body[..], whole);
+        assert!(!prepared.drop_usage_chunk);
+        assert_eq!(prepared.facts.model.as_deref(), Some("gpt-6-luna"));
+    }
+
+    #[test]
+    fn a_body_prepare_cannot_read_goes_as_sent_and_says_nothing() {
+        let body = "\u{feff}{\"model\":\"gpt-6-luna\",\"stream\":true}";
+        let prepared = prepare(Bytes::from(body));
+        assert_eq!(&prepared.body[..], body.as_bytes());
+        assert!(!prepared.drop_usage_chunk);
+        assert_eq!(prepared.facts, RequestFacts::default());
+    }
+
+    #[test]
+    fn only_default_is_the_standard_tier_and_another_tier_sticks() {
+        let tier = |chunks: &[&str]| {
+            let mut usage = Usage::default();
+            for chunk in chunks {
+                let event = format!("data: {chunk}\n\n");
+                read_event(&Event::all_of(event.as_bytes())[0], &mut usage)
+                    .expect("a readable chunk");
+            }
+            (usage.standard_tier, usage.surcharge)
+        };
+        let default = r#"{"choices":[],"service_tier":"default"}"#;
+        assert_eq!(tier(&[default]), (true, None));
+        assert_eq!(
+            tier(&[r#"{"choices":[],"service_tier":"flex"}"#]),
+            (false, Some(Surcharge::ServiceTier))
+        );
+        assert_eq!(
+            tier(&[r#"{"choices":[],"service_tier":"fast"}"#, default]),
+            (true, Some(Surcharge::ServiceTier))
+        );
+        assert_eq!(
+            tier(&[r#"{"choices":[]}"#, r#"{"choices":[],"service_tier":null}"#]),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn a_tier_that_is_not_a_string_says_nothing_and_keeps_the_counts() {
+        let mut usage = Usage::default();
+        read_reply(
+            br#"{"service_tier":{"name":"default"},"usage":{"prompt_tokens":3,"completion_tokens":4}}"#,
+            &mut usage,
+        )
+        .expect("a readable completion");
+        assert_eq!((usage.standard_tier, usage.surcharge), (false, None));
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(3), Some(4))
         );
     }
 }

@@ -9,7 +9,7 @@ use axum::{
 };
 
 use super::{body_or_error, guard::Guarded};
-use crate::{AppState, error::AppError, upstream::Reply, usage::openai::ask_for_usage};
+use crate::{AppState, error::AppError, upstream::Reply, usage::openai::prepare};
 
 /// Forwards the body and answers with the upstream's status, `content-type`
 /// and body: a reply streamed as server-sent events is passed on event by
@@ -26,17 +26,12 @@ pub(super) async fn chat_completions(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Reply, AppError> {
     let body = body_or_error(body, state.openai_max_body_mib)?;
-    let (body, drop_usage_chunk) = match ask_for_usage(&body) {
-        Some(edited) => (edited, true),
-        None => (body, false),
-    };
     state
         .openai
         .chat_completions(
             guarded.started,
             headers.get(CONTENT_TYPE).cloned(),
-            body,
-            drop_usage_chunk,
+            prepare(body),
         )
         .await
 }

@@ -2,19 +2,13 @@
 //! body that is not JSON is refused before the body is read, and the upstream
 //! never sees it.
 
-use std::time::Duration;
-
 use reqwest::StatusCode;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
 
-use crate::helpers::{TestApp, config_with_upstream, json_body, upstream_never_called};
+use crate::helpers::{TestApp, config_with_upstream, json_body, raw_status, upstream_never_called};
 
 const CHAT: &str = "/openai/v1/chat/completions";
 const REQUEST: &str = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Say hi"}]}"#;
@@ -38,39 +32,6 @@ async fn assert_refused(response: reqwest::Response, status: StatusCode, kind: &
     assert_eq!(response.status(), status);
     assert_eq!(response.headers()["content-type"], "application/json");
     assert_eq!(json_body(response).await["error"]["type"], kind);
-}
-
-/// Sends `head`, a request line and headers with no body, on a new
-/// connection and returns the response's status code. For requests reqwest
-/// cannot shape: an absolute-form request line, a repeated `Host`, or a body
-/// that is announced but never sent.
-async fn raw_status(app: &TestApp, head: &str) -> u16 {
-    let mut socket = TcpStream::connect(app.addr)
-        .await
-        .expect("connect to the gateway");
-    socket
-        .write_all(head.as_bytes())
-        .await
-        .expect("send the request head");
-    let mut response = Vec::new();
-    let mut buffer = [0; 1024];
-    while !response.windows(2).any(|pair| pair == b"\r\n") {
-        let read = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut buffer))
-            .await
-            .expect("an answer within 3 s")
-            .expect("read the response");
-        assert!(
-            read > 0,
-            "the gateway closed the connection without answering"
-        );
-        response.extend_from_slice(&buffer[..read]);
-    }
-    let status_line = String::from_utf8_lossy(&response);
-    status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .expect("an HTTP status line")
 }
 
 #[tokio::test]

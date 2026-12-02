@@ -7,11 +7,6 @@
 //! no float ever holds money. $1 per million tokens is 1 micro-dollar per
 //! token, so `"0.10"` becomes 100,000.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the usage rows compute costs from a later commit")
-)]
-
 use std::{collections::HashMap, fs, path::Path};
 
 use anyhow::{Context, bail};

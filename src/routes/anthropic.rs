@@ -9,7 +9,7 @@ use axum::{
 };
 
 use super::{body_or_error, guard::Guarded};
-use crate::{AppState, error::AppError, upstream::Reply};
+use crate::{AppState, error::AppError, upstream::Reply, usage::anthropic::read_request};
 
 /// Forwards the body unchanged, with the headers `upstream::anthropic`
 /// allows, and answers as the OpenAI route does: the upstream's status,
@@ -23,8 +23,9 @@ pub(super) async fn messages(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Reply, AppError> {
     let body = body_or_error(body, state.anthropic_max_body_mib)?;
+    let facts = read_request(&body);
     state
         .anthropic
-        .messages(guarded.started, &headers, body)
+        .messages(guarded.started, &headers, body, facts)
         .await
 }

@@ -54,7 +54,7 @@ A Rust gateway in front of the OpenAI and Anthropic APIs: streaming passthrough,
 
 ## Commands
 
-- `make check`: fmt, clippy (warnings are errors), tests. The only thing that says PASS. The tests need Postgres and Redis up (next line); CI starts the same compose file first.
+- `make check`: fmt, clippy (warnings are errors), tests, then the migrations and sqlx's `prepare --check` (needs sqlx-cli 0.9.1). The only thing that says PASS. The tests need Postgres and Redis up (next line); CI starts the same compose file first.
 - `docker compose -f deploy/docker-compose.yml up -d`: Postgres and Redis.
 - `cargo run`: gateway on port 8088. Lanes use 8090, the twin 8000, the mock upstream 9000.
 

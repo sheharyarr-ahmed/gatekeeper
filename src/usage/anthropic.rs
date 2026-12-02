@@ -1,12 +1,33 @@
-//! Anthropic's side of usage: reading it from a message and from a stream's
-//! events.
+//! Anthropic's side of usage: what a request asks for that changes its
+//! price, and reading usage from a message and from a stream's events.
 
 use std::time::Instant;
 
 use serde::Deserialize;
 
-use super::Usage;
+use super::{Members, RequestFacts, Surcharge, Usage, Word};
 use crate::stream::Event;
+
+/// Reads a messages body once, for the model it names and for the price
+/// modifiers it asks for that the price table does not carry (A8): fast mode
+/// (`"speed": "fast"`) and US-only inference (`"inference_geo": "us"`).
+pub(crate) fn read_request(body: &[u8]) -> RequestFacts {
+    let Some(members) = Members::parse(body) else {
+        return RequestFacts::default();
+    };
+    let surcharge = if members.string("speed").as_deref() == Some("fast") {
+        Some(Surcharge::FastMode)
+    } else if members.string("inference_geo").as_deref() == Some("us") {
+        Some(Surcharge::UsOnlyInference)
+    } else {
+        None
+    };
+    RequestFacts {
+        model: members.model(),
+        surcharge,
+        readable: true,
+    }
+}
 
 /// The parts of a message, whole or inside `message_start`, that usage needs.
 #[derive(Deserialize)]
@@ -34,11 +55,32 @@ struct Counts {
     output_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    /// The cache writes by lifetime.
+    cache_creation: Option<CacheCreation>,
+    /// Server-side tool calls, each with its own fee (A8).
+    server_tool_use: Option<ServerToolUse>,
+    // These three were read only through a summary of the usage object (the
+    // plan's warning), so each is checked when present and ignored otherwise.
+    service_tier: Option<Word>,
+    speed: Option<Word>,
+    inference_geo: Option<Word>,
+}
+
+#[derive(Deserialize)]
+struct CacheCreation {
+    ephemeral_5m_input_tokens: Option<u64>,
+    ephemeral_1h_input_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ServerToolUse {
+    web_search_requests: Option<u64>,
 }
 
 impl Counts {
-    /// Each count reported here replaces the one before it; a count left out
-    /// or `null` keeps its earlier value.
+    /// Each count reported here, and the cache split, replaces the one before
+    /// it; one left out or `null` keeps its earlier value. The first
+    /// surcharge reported sticks.
     fn apply(self, usage: &mut Usage) {
         usage.input_tokens = self.input_tokens.or(usage.input_tokens);
         usage.output_tokens = self.output_tokens.or(usage.output_tokens);
@@ -48,6 +90,27 @@ impl Counts {
         usage.cache_write_input_tokens = self
             .cache_creation_input_tokens
             .or(usage.cache_write_input_tokens);
+        if let Some(split) = self.cache_creation {
+            usage.cache_writes_by_lifetime = Some((
+                split.ephemeral_5m_input_tokens.unwrap_or(0),
+                split.ephemeral_1h_input_tokens.unwrap_or(0),
+            ));
+        }
+        let searches = self
+            .server_tool_use
+            .and_then(|tools| tools.web_search_requests);
+        let surcharge = if self.service_tier.is_some_and(|tier| tier.is("priority")) {
+            Some(Surcharge::ServiceTier)
+        } else if self.speed.is_some_and(|speed| speed.is("fast")) {
+            Some(Surcharge::FastMode)
+        } else if self.inference_geo.is_some_and(|geo| geo.is("us")) {
+            Some(Surcharge::UsOnlyInference)
+        } else if searches.is_some_and(|searches| searches > 0) {
+            Some(Surcharge::WebSearch)
+        } else {
+            None
+        };
+        usage.surcharge = usage.surcharge.or(surcharge);
     }
 }
 
@@ -164,6 +227,9 @@ data: {"type": "message_stop"}
                 cache_read_input_tokens: None,
                 cache_write_input_tokens: None,
                 first_output: None,
+                standard_tier: false,
+                surcharge: None,
+                cache_writes_by_lifetime: None,
             }
         );
     }
@@ -208,7 +274,122 @@ data: {"type": "message_stop"}
                 cache_read_input_tokens: Some(3),
                 cache_write_input_tokens: Some(7),
                 first_output: None,
+                standard_tier: false,
+                surcharge: None,
+                cache_writes_by_lifetime: None,
             }
+        );
+    }
+
+    #[test]
+    fn read_request_finds_the_model_and_the_surcharges_it_asks_for() {
+        let facts = |body: &str| read_request(body.as_bytes());
+        assert_eq!(
+            facts(r#"{"model":"claude-haiku-5-5","max_tokens":32}"#),
+            RequestFacts {
+                model: Some("claude-haiku-5-5".into()),
+                surcharge: None,
+                readable: true,
+            }
+        );
+        assert_eq!(
+            facts(r#"{"model":"m","speed":"fast"}"#).surcharge,
+            Some(Surcharge::FastMode)
+        );
+        assert_eq!(
+            facts(r#"{"model":"m","inference_geo":"us"}"#).surcharge,
+            Some(Surcharge::UsOnlyInference)
+        );
+        assert_eq!(
+            facts(r#"{"model":"m","speed":"standard","inference_geo":"global"}"#).surcharge,
+            None
+        );
+        assert_eq!(facts("\u{feff}{}"), RequestFacts::default());
+    }
+
+    #[test]
+    fn the_cache_split_comes_from_cache_creation_and_the_latest_one_wins() {
+        let start = concat!(
+            "event: message_start\n",
+            r#"data: {"type":"message_start","message":{"id":"msg_1","model":"claude-haiku-5-5","usage":{"input_tokens":10,"#,
+            r#""cache_creation_input_tokens":30,"cache_read_input_tokens":5,"#,
+            r#""cache_creation":{"ephemeral_5m_input_tokens":20,"ephemeral_1h_input_tokens":10},"output_tokens":1}}}"#,
+            "\n\n",
+            "event: message_delta\n",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"#,
+            "\n\n",
+        );
+        let mut usage = Usage::default();
+        for event in Event::all_of(start.as_bytes()) {
+            read_event(&event, &mut usage).expect("a readable event");
+        }
+        assert_eq!(usage.cache_write_input_tokens, Some(30));
+        assert_eq!(usage.cache_writes_by_lifetime, Some((20, 10)));
+        let delta = concat!(
+            "event: message_delta\n",
+            r#"data: {"type":"message_delta","usage":{"cache_creation":{"ephemeral_1h_input_tokens":30}}}"#,
+            "\n\n",
+        );
+        read_event(&Event::all_of(delta.as_bytes())[0], &mut usage).expect("a readable event");
+        assert_eq!(usage.cache_writes_by_lifetime, Some((0, 30)));
+    }
+
+    #[test]
+    fn surcharges_the_usage_reports_are_kept_and_the_first_sticks() {
+        let surcharge = |extra: &str| {
+            let body = format!(
+                r#"{{"id":"msg_1","model":"m","usage":{{"input_tokens":1,"output_tokens":1{extra}}}}}"#
+            );
+            let mut usage = Usage::default();
+            read_reply(body.as_bytes(), &mut usage).expect("a readable message");
+            usage.surcharge
+        };
+        assert_eq!(surcharge(""), None);
+        assert_eq!(surcharge(r#","service_tier":"standard""#), None);
+        assert_eq!(
+            surcharge(r#","service_tier":"priority""#),
+            Some(Surcharge::ServiceTier)
+        );
+        assert_eq!(surcharge(r#","speed":"fast""#), Some(Surcharge::FastMode));
+        assert_eq!(
+            surcharge(r#","inference_geo":"us""#),
+            Some(Surcharge::UsOnlyInference)
+        );
+        assert_eq!(
+            surcharge(r#","server_tool_use":{"web_search_requests":0}"#),
+            None
+        );
+        assert_eq!(
+            surcharge(r#","server_tool_use":{"web_search_requests":2}"#),
+            Some(Surcharge::WebSearch)
+        );
+        let mut usage = Usage::default();
+        read_reply(
+            br#"{"usage":{"input_tokens":1,"output_tokens":1,"speed":"fast"}}"#,
+            &mut usage,
+        )
+        .expect("a readable message");
+        let delta = concat!(
+            "event: message_delta\n",
+            r#"data: {"type":"message_delta","usage":{"output_tokens":2,"speed":"standard"}}"#,
+            "\n\n",
+        );
+        read_event(&Event::all_of(delta.as_bytes())[0], &mut usage).expect("a readable event");
+        assert_eq!(usage.surcharge, Some(Surcharge::FastMode));
+    }
+
+    #[test]
+    fn a_summary_only_field_of_another_shape_keeps_the_counts() {
+        let mut usage = Usage::default();
+        read_reply(
+            br#"{"usage":{"input_tokens":4,"output_tokens":2,"service_tier":{"tier":"priority"},"speed":7}}"#,
+            &mut usage,
+        )
+        .expect("a readable message");
+        assert_eq!(usage.surcharge, None);
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(4), Some(2))
         );
     }
 }
