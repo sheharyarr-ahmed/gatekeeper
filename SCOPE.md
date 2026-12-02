@@ -33,3 +33,6 @@ Slices S0 to S7, in the vault's Gatekeeper Slice Plan note.
 - Cross-provider translation and failover.
 - Semantic cache.
 - A live deployed demo.
+- Log each upstream's host (no credentials, no path) when the gateway starts, so a run aimed at the real providers by mistake shows at once. It happened in S0's review and in S1's demo. The log-content rule has to allow it first.
+- Keep `make check` from echoing `DATABASE_URL`: it prints the password, today only the public compose one.
+- Build the sqlx queries offline by default (`SQLX_OFFLINE` in `.cargo/config.toml`). With `DATABASE_URL` set, `query!` checks against that database, so a fresh, unmigrated one fails to compile.
