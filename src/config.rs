@@ -32,11 +32,26 @@ pub struct Config {
     /// into numbers, and a type error would print the value.
     #[serde(skip)]
     pub openai_api_key: Option<SecretString>,
-    /// `GATEKEEPER_UPSTREAM_TIMEOUT_SECS`: the whole upstream exchange, from
-    /// connecting to the last byte of the reply. 600 s, as in the official
-    /// OpenAI and Anthropic Python SDKs.
-    #[serde(rename = "upstream_timeout_secs", deserialize_with = "whole_seconds")]
-    pub upstream_timeout: Duration,
+    /// `GATEKEEPER_UPSTREAM_FIRST_BYTE_TIMEOUT_SECS`: from sending a request
+    /// to the first bytes of the reply's body. For a whole reply that is in
+    /// effect the whole reply, which providers send in one piece.
+    #[serde(
+        rename = "upstream_first_byte_timeout_secs",
+        deserialize_with = "whole_seconds"
+    )]
+    pub upstream_first_byte_timeout: Duration,
+    /// `GATEKEEPER_UPSTREAM_IDLE_TIMEOUT_SECS`: the longest silence between
+    /// two chunks of a reply, after the first. Nothing caps a whole reply.
+    #[serde(
+        rename = "upstream_idle_timeout_secs",
+        deserialize_with = "whole_seconds"
+    )]
+    pub upstream_idle_timeout: Duration,
+    /// `GATEKEEPER_OPENAI_MAX_BODY_MIB`: the largest request body the OpenAI
+    /// route accepts, in MiB. OpenAI documents "512 MB total payload per
+    /// request"; counted in MiB, Gatekeeper never refuses a body OpenAI takes.
+    #[serde(deserialize_with = "at_least_one")]
+    pub openai_max_body_mib: u32,
 }
 
 impl Default for Config {
@@ -47,7 +62,13 @@ impl Default for Config {
             redis_url: "redis://127.0.0.1:6379".into(),
             openai_base_url: "https://api.openai.com".into(),
             openai_api_key: None,
-            upstream_timeout: Duration::from_secs(600),
+            // The official OpenAI and Anthropic Python SDKs wait 600 s for
+            // each read (httpx's read timeout is a wait between chunks) and
+            // never cap the whole exchange. Matching them, Gatekeeper never
+            // cuts a reply an SDK would still be waiting for.
+            upstream_first_byte_timeout: Duration::from_secs(600),
+            upstream_idle_timeout: Duration::from_secs(600),
+            openai_max_body_mib: 512,
         }
     }
 }
@@ -92,6 +113,13 @@ fn whole_seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration,
     }
 }
 
+fn at_least_one<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    match u32::deserialize(deserializer)? {
+        0 => Err(de::Error::custom("must be at least 1")),
+        value => Ok(value),
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::result_large_err,
@@ -116,7 +144,8 @@ mod tests {
             assert_eq!(config.redis_url.expose_secret(), "redis://127.0.0.1:6379");
             assert_eq!(config.openai_base_url, "https://api.openai.com");
             assert!(config.openai_api_key.is_none());
-            assert_eq!(config.upstream_timeout, Duration::from_secs(600));
+            assert_eq!(config.upstream_first_byte_timeout, Duration::from_secs(600));
+            assert_eq!(config.upstream_idle_timeout, Duration::from_secs(600));
             Ok(())
         });
     }
@@ -188,13 +217,46 @@ mod tests {
     }
 
     #[test]
-    fn upstream_timeout_comes_in_whole_seconds_and_rejects_zero() {
+    fn first_byte_and_idle_timeouts_come_in_whole_seconds_and_reject_zero() {
         Jail::expect_with(|jail| {
             jail.clear_env();
-            jail.set_env("GATEKEEPER_UPSTREAM_TIMEOUT_SECS", "30");
+            jail.set_env("GATEKEEPER_UPSTREAM_FIRST_BYTE_TIMEOUT_SECS", "30");
+            jail.set_env("GATEKEEPER_UPSTREAM_IDLE_TIMEOUT_SECS", "45");
             let config = Config::load().expect("config loads");
-            assert_eq!(config.upstream_timeout, Duration::from_secs(30));
-            jail.set_env("GATEKEEPER_UPSTREAM_TIMEOUT_SECS", "0");
+            assert_eq!(config.upstream_first_byte_timeout, Duration::from_secs(30));
+            assert_eq!(config.upstream_idle_timeout, Duration::from_secs(45));
+            for name in [
+                "GATEKEEPER_UPSTREAM_FIRST_BYTE_TIMEOUT_SECS",
+                "GATEKEEPER_UPSTREAM_IDLE_TIMEOUT_SECS",
+            ] {
+                jail.set_env(name, "0");
+                assert!(Config::load().is_err(), "{name}=0");
+                jail.set_env(name, "1.5");
+                assert!(Config::load().is_err(), "{name}=1.5");
+                jail.set_env(name, "30");
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn body_limits_default_to_the_providers_documented_maximums() {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            let config = Config::load().expect("defaults load");
+            assert_eq!(config.openai_max_body_mib, 512);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn body_limits_come_in_whole_mib_and_reject_zero() {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.set_env("GATEKEEPER_OPENAI_MAX_BODY_MIB", "1");
+            let config = Config::load().expect("config loads");
+            assert_eq!(config.openai_max_body_mib, 1);
+            jail.set_env("GATEKEEPER_OPENAI_MAX_BODY_MIB", "0");
             assert!(Config::load().is_err());
             Ok(())
         });

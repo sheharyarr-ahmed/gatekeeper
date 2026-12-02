@@ -16,7 +16,10 @@ use axum::Router;
 use secrecy::ExposeSecret;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
-use crate::{config::Config, upstream::openai::OpenAi};
+use crate::{
+    config::Config,
+    upstream::{Timeouts, openai::OpenAi},
+};
 
 /// How long `/readyz` waits for each dependency.
 const READY_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -31,6 +34,8 @@ pub(crate) struct AppState {
     /// The port the gateway serves on: the Host guard accepts only this one
     /// (O13).
     pub(crate) listen_port: u16,
+    /// The OpenAI route's body limit, in MiB, for its 413 message.
+    pub(crate) openai_max_body_mib: u32,
 }
 
 impl AppState {
@@ -43,18 +48,23 @@ impl AppState {
             .context("DATABASE_URL is not a valid Postgres URL")?;
         let redis = redis::Client::open(config.redis_url.expose_secret())
             .context("REDIS_URL is not a valid Redis URL")?;
-        let client = upstream::http_client(config.upstream_timeout)
-            .context("could not build the upstream HTTP client")?;
+        let client = upstream::http_client().context("could not build the upstream HTTP client")?;
+        let timeouts = Timeouts {
+            first_byte: config.upstream_first_byte_timeout,
+            idle: config.upstream_idle_timeout,
+        };
         let openai = OpenAi::new(
             &config.openai_base_url,
             config.openai_api_key.as_ref(),
             client,
+            timeouts,
         )?;
         Ok(Self {
             db,
             redis,
             openai,
             listen_port: config.listen_addr.port(),
+            openai_max_body_mib: config.openai_max_body_mib,
         })
     }
 }

@@ -15,8 +15,8 @@ use wiremock::{
 };
 
 use crate::helpers::{
-    TEST_PROVIDER_KEY, TestApp, closed_port, config_with_upstream, json_body, test_config,
-    upstream_never_called,
+    Step, TEST_PROVIDER_KEY, TestApp, closed_port, config_with_upstream, json_body,
+    scripted_upstream, test_config, upstream_never_called,
 };
 
 const CHAT: &str = "/openai/v1/chat/completions";
@@ -174,7 +174,7 @@ async fn slow_upstream_returns_504() {
         .mount(&upstream)
         .await;
     let mut config = config_with_upstream(&upstream);
-    config.upstream_timeout = Duration::from_millis(200);
+    config.upstream_first_byte_timeout = Duration::from_millis(200);
     let app = TestApp::spawn_with(config).await;
 
     let response = post_chat(&app, REQUEST).await;
@@ -223,14 +223,97 @@ async fn missing_provider_key_returns_503_without_calling_upstream() {
 #[tokio::test]
 async fn oversized_body_returns_413_envelope() {
     let upstream = upstream_never_called().await;
-    let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
+    let mut config = config_with_upstream(&upstream);
+    config.openai_max_body_mib = 1;
+    let app = TestApp::spawn_with(config).await;
 
-    let response = post_chat(&app, vec![b' '; 2 * 1024 * 1024 + 1]).await;
+    let response = post_chat(&app, vec![b' '; 1024 * 1024 + 1]).await;
 
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = json_body(response).await;
+    assert_eq!(body["error"]["type"], "request_too_large");
+    assert_eq!(
+        body["error"]["message"],
+        "the request body is larger than 1 MiB"
+    );
+}
+
+#[tokio::test]
+async fn bodies_past_s0s_2_mib_limit_reach_the_upstream() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    // The default limit: 512 MiB.
+    let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
+    let size = 3 * 1024 * 1024;
+
+    let response = post_chat(&app, vec![b' '; size]).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let received = upstream
+        .received_requests()
+        .await
+        .expect("wiremock records requests");
+    assert_eq!(received[0].body.len(), size);
+}
+
+#[tokio::test]
+async fn idle_whole_reply_returns_504() {
+    let upstream = scripted_upstream(vec![
+        Step::Send(
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"id\":"
+                .to_vec(),
+        ),
+        Step::Wait(Duration::from_secs(10)),
+    ]);
+    let mut config = test_config();
+    config.openai_base_url = upstream;
+    config.openai_api_key = Some(TEST_PROVIDER_KEY.into());
+    config.upstream_idle_timeout = Duration::from_millis(200);
+    let app = TestApp::spawn_with(config).await;
+
+    let response = tokio::time::timeout(Duration::from_secs(3), post_chat(&app, REQUEST))
+        .await
+        .expect("an answer within 3 s, while the upstream stays quiet for 10 s");
+
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(
         json_body(response).await["error"]["type"],
-        "request_too_large"
+        "upstream_timeout"
+    );
+}
+
+#[tokio::test]
+async fn steady_slow_reply_is_not_cut() {
+    let reply = br#"{"id":"chatcmpl-steady","object":"chat.completion","choices":[]}"#;
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        reply.len()
+    );
+    // 20 pieces, 75 ms apart: 1.5 s in all, longer than either timeout, with
+    // every silence far shorter than the idle timeout.
+    let mut steps = vec![Step::Send(head.into_bytes())];
+    for piece in reply.chunks(reply.len().div_ceil(20)) {
+        steps.push(Step::Wait(Duration::from_millis(75)));
+        steps.push(Step::Send(piece.to_vec()));
+    }
+    let mut config = test_config();
+    config.openai_base_url = scripted_upstream(steps);
+    config.openai_api_key = Some(TEST_PROVIDER_KEY.into());
+    config.upstream_first_byte_timeout = Duration::from_secs(1);
+    config.upstream_idle_timeout = Duration::from_secs(1);
+    let app = TestApp::spawn_with(config).await;
+
+    let response = post_chat(&app, REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.bytes().await.expect("read the body"),
+        reply.as_slice()
     );
 }
 

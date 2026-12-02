@@ -12,8 +12,6 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::routes::BODY_LIMIT_BYTES;
-
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error("streaming is not supported yet: leave \"stream\" out or set it to false")]
@@ -28,8 +26,9 @@ pub enum AppError {
     NotFound,
     #[error("this path does not accept that method")]
     MethodNotAllowed,
-    #[error("the request body is larger than {} MiB", BODY_LIMIT_BYTES / (1024 * 1024))]
-    RequestTooLarge,
+    /// The limit of the route that refused the body.
+    #[error("the request body is larger than {limit_mib} MiB")]
+    RequestTooLarge { limit_mib: u32 },
     #[error("the request content-type must be application/json")]
     UnsupportedMediaType,
     #[error("the upstream provider could not be reached")]
@@ -52,7 +51,7 @@ impl AppError {
             Self::HostNotAllowed => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::RequestTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::UpstreamUnavailable | Self::UpstreamAuthFailed => StatusCode::BAD_GATEWAY,
             Self::ProviderNotConfigured | Self::NotReady(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -68,7 +67,7 @@ impl AppError {
             Self::HostNotAllowed => "host_not_allowed",
             Self::NotFound => "not_found",
             Self::MethodNotAllowed => "method_not_allowed",
-            Self::RequestTooLarge => "request_too_large",
+            Self::RequestTooLarge { .. } => "request_too_large",
             Self::UnsupportedMediaType => "unsupported_media_type",
             Self::UpstreamUnavailable => "upstream_unavailable",
             Self::UpstreamAuthFailed => "upstream_auth_failed",
@@ -88,8 +87,9 @@ impl IntoResponse for AppError {
     }
 }
 
-/// Lets `?` turn a failed upstream call into 504 (any timeout, connect or
-/// total) or 502 (refused, reset, unreadable reply). The cause goes to the
+/// Lets `?` turn a failed upstream call into 504 (the connect timeout; the
+/// first-byte and idle waits are timed in `upstream`) or 502 (refused, reset,
+/// unreadable reply). The cause goes to the
 /// log only: a reqwest error carries its kind, the URL and the underlying
 /// error, never headers, so never the key.
 impl From<reqwest::Error> for AppError {
@@ -133,7 +133,7 @@ mod tests {
                 "method_not_allowed",
             ),
             (
-                AppError::RequestTooLarge,
+                AppError::RequestTooLarge { limit_mib: 1 },
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request_too_large",
             ),
@@ -200,8 +200,8 @@ mod tests {
     #[test]
     fn request_too_large_names_the_limit() {
         assert_eq!(
-            AppError::RequestTooLarge.to_string(),
-            "the request body is larger than 2 MiB"
+            AppError::RequestTooLarge { limit_mib: 512 }.to_string(),
+            "the request body is larger than 512 MiB"
         );
     }
 }

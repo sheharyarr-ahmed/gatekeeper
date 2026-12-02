@@ -23,7 +23,9 @@ pub(super) async fn chat_completions(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, AppError> {
     let body = body.map_err(|rejection| match rejection.status() {
-        StatusCode::PAYLOAD_TOO_LARGE => AppError::RequestTooLarge,
+        StatusCode::PAYLOAD_TOO_LARGE => AppError::RequestTooLarge {
+            limit_mib: state.openai_max_body_mib,
+        },
         _ => AppError::InvalidRequestBody,
     })?;
     // S1 replaces this refusal with the streaming path.

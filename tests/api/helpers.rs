@@ -1,4 +1,9 @@
-use std::net::SocketAddr;
+use std::{
+    io::{Read, Write},
+    net::SocketAddr,
+    thread,
+    time::Duration,
+};
 
 use gatekeeper::config::Config;
 use tokio::net::TcpListener;
@@ -80,6 +85,68 @@ pub async fn upstream_never_called() -> MockServer {
         .mount(&upstream)
         .await;
     upstream
+}
+
+/// One step of a scripted upstream's reply.
+pub enum Step {
+    /// Write these bytes to the gateway.
+    Send(Vec<u8>),
+    /// Do nothing for this long.
+    Wait(Duration),
+}
+
+/// An upstream on a raw socket that reads one request whole, then answers by
+/// following `steps`: for replies wiremock cannot pace, as it sends each
+/// reply whole. Returns its base URL.
+pub fn scripted_upstream(steps: Vec<Step>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free local port");
+    let addr = listener.local_addr().expect("read the bound address");
+    thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else {
+            return;
+        };
+        read_request(&mut socket);
+        for step in steps {
+            match step {
+                Step::Send(bytes) => {
+                    if socket.write_all(&bytes).is_err() {
+                        return;
+                    }
+                }
+                Step::Wait(duration) => thread::sleep(duration),
+            }
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Reads one request: the head up to its blank line, then `content-length`
+/// bytes of body.
+fn read_request(socket: &mut std::net::TcpStream) {
+    let mut request = Vec::new();
+    let mut buffer = [0; 8192];
+    let head_end = loop {
+        if let Some(end) = request.windows(4).position(|four| four == b"\r\n\r\n") {
+            break end + 4;
+        }
+        match socket.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => request.extend_from_slice(&buffer[..read]),
+        }
+    };
+    let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+    let length: usize = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0);
+    let mut received = request.len() - head_end;
+    while received < length {
+        match socket.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => received += read,
+        }
+    }
 }
 
 /// A local port with nothing listening on it: bound to get a free number,

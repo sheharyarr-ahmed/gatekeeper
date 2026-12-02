@@ -9,7 +9,9 @@ use axum::{
     },
 };
 use secrecy::{ExposeSecret, SecretString};
+use tokio::time::Instant;
 
+use super::{Timeouts, read_whole, send};
 use crate::error::AppError;
 
 pub(crate) struct OpenAi {
@@ -18,6 +20,7 @@ pub(crate) struct OpenAi {
     /// `Bearer <key>`, built once and marked sensitive, so its `Debug` prints
     /// "Sensitive". `None` when no key is configured.
     authorization: Option<HeaderValue>,
+    timeouts: Timeouts,
 }
 
 /// The upstream's answer, read whole. S0 never reads a stream (see
@@ -34,11 +37,13 @@ impl OpenAi {
         base_url: &str,
         api_key: Option<&SecretString>,
         client: reqwest::Client,
+        timeouts: Timeouts,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             client,
             chat_completions_url: chat_completions_url(base_url)?,
             authorization: api_key.map(bearer).transpose()?,
+            timeouts,
         })
     }
 
@@ -62,7 +67,8 @@ impl OpenAi {
             request = request.header(CONTENT_TYPE, content_type);
         }
 
-        let response = request.send().await?;
+        let first_byte_deadline = Instant::now() + self.timeouts.first_byte;
+        let response = send(request, first_byte_deadline).await?;
         let status = response.status();
         // The provider rejected the server's own key. Its body can quote part
         // of the key (OpenAI's does), and the client cannot fix it anyway.
@@ -81,7 +87,7 @@ impl OpenAi {
             return Err(AppError::StreamingNotSupported);
         }
         let content_type = response.headers().get(CONTENT_TYPE).cloned();
-        let body = response.bytes().await?;
+        let body = read_whole(response, first_byte_deadline, self.timeouts.idle).await?;
         Ok(Reply {
             status,
             content_type,

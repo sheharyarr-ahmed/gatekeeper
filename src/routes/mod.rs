@@ -16,22 +16,20 @@ use tracing::Level;
 
 use crate::{AppState, error::AppError};
 
-/// Largest request body accepted: axum's default, kept for S0 (S1 checks
-/// the providers' limits). The `request_too_large` message names it.
-pub(crate) const BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
-
 pub(crate) fn router(state: Arc<AppState>) -> Router {
+    // Each provider route takes bodies up to its provider's documented
+    // maximum (configurable); the other routes read no body.
+    let openai_body_limit = mib_to_bytes(state.openai_max_body_mib);
     Router::new()
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .route(
             "/openai/v1/chat/completions",
-            post(openai::chat_completions),
+            post(openai::chat_completions).layer(DefaultBodyLimit::max(openai_body_limit)),
         )
         // Must stay below every `.route`: it only reaches routes added before it.
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
-        .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
         .layer(
             // One log line per request: method, path, status, latency.
             // Headers stay out of the log: they carry API keys (Rule 1).
@@ -48,6 +46,11 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
                 ),
         )
         .with_state(state)
+}
+
+/// `mib` mebibytes in bytes, saturating where `usize` is too narrow.
+fn mib_to_bytes(mib: u32) -> usize {
+    usize::try_from(u64::from(mib) << 20).unwrap_or(usize::MAX)
 }
 
 async fn not_found() -> AppError {
