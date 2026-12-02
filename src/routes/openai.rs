@@ -43,6 +43,9 @@ pub(super) async fn chat_completions(
 /// True when the body is a JSON object whose `stream` is `true`. With a
 /// repeated key the last one wins, as in Python's and Go's JSON parsers.
 /// Anything else (no `stream`, `false`, not JSON) is for the provider to judge.
+/// A body serde_json cannot read but the provider can (a leading BOM, a lone
+/// surrogate escape, nesting past 128 levels) gets through here; if the
+/// provider then streams, `upstream::openai` refuses the reply unread.
 fn asks_for_stream(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .is_ok_and(|json| json.get("stream").and_then(serde_json::Value::as_bool) == Some(true))

@@ -1,7 +1,12 @@
 //! The OpenAI passthrough, against a wiremock upstream. No test calls a real
 //! provider (Rule 6).
 
-use std::time::Duration;
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    thread,
+    time::Duration,
+};
 
 use reqwest::StatusCode;
 use wiremock::{
@@ -26,6 +31,25 @@ async fn upstream_never_called() -> MockServer {
         .mount(&upstream)
         .await;
     upstream
+}
+
+/// A provider that sends stream headers at once, then holds the body for ten
+/// seconds: a gateway that reads the reply would wait that long. wiremock
+/// cannot do this, as it sends each reply whole.
+fn slow_streaming_upstream() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a free local port");
+    let addr = listener.local_addr().expect("read the bound address");
+    thread::spawn(move || {
+        let Ok((mut socket, _)) = listener.accept() else {
+            return;
+        };
+        let mut request = [0; 64 * 1024];
+        let _ = socket.read(&mut request);
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n");
+        thread::sleep(Duration::from_secs(10));
+        let _ = socket.write_all(b"data: [DONE]\n\n");
+    });
+    format!("http://{addr}")
 }
 
 async fn post_chat(app: &TestApp, body: impl Into<reqwest::Body>) -> reqwest::Response {
@@ -219,4 +243,54 @@ async fn oversized_body_returns_413_envelope() {
         json_body(response).await["error"]["type"],
         "request_too_large"
     );
+}
+
+#[tokio::test]
+async fn streamed_reply_is_refused_unread() {
+    let mut config = test_config();
+    config.openai_base_url = slow_streaming_upstream();
+    config.openai_api_key = Some(TEST_PROVIDER_KEY.into());
+    let app = TestApp::spawn_with(config).await;
+    // serde_json refuses the lone surrogate escape, so the request check
+    // cannot see "stream": true and the body goes upstream.
+    let body = r#"{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"Say hi \ud83d"}]}"#;
+
+    let response = tokio::time::timeout(Duration::from_secs(3), post_chat(&app, body))
+        .await
+        .expect("an answer within 3 s, while the upstream holds its stream for 10 s");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(response).await["error"]["type"],
+        "streaming_not_supported"
+    );
+}
+
+#[tokio::test]
+async fn rejected_server_key_returns_502_without_the_provider_body() {
+    let upstream = MockServer::start().await;
+    // OpenAI's 401 quotes the start and the end of the key it rejected.
+    let key = TEST_PROVIDER_KEY;
+    let (start, end) = (&key[..8], &key[key.len() - 4..]);
+    let rejection = format!(
+        r#"{{"error":{{"message":"Incorrect API key provided: {start}****{end}.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}}}"#
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(401).set_body_raw(rejection, "application/json"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
+
+    let response = post_chat(&app, REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = response.text().await.expect("read the body");
+    assert!(
+        !body.contains(start) && !body.contains(end),
+        "no part of the key reaches the client: {body}"
+    );
+    let body: serde_json::Value = serde_json::from_str(&body).expect("the body is JSON");
+    assert_eq!(body["error"]["type"], "upstream_auth_failed");
 }

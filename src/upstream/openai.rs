@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use axum::{
     body::Bytes,
     http::{
-        HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, StatusCode,
         header::{AUTHORIZATION, CONTENT_TYPE},
     },
 };
@@ -20,8 +20,9 @@ pub(crate) struct OpenAi {
     authorization: Option<HeaderValue>,
 }
 
-/// The upstream's answer, read whole. S0 never forwards a stream, so a
-/// failure halfway through the reply still becomes a clean 502 or 504.
+/// The upstream's answer, read whole. S0 never reads a stream (see
+/// `chat_completions`), so a failure halfway through the reply still becomes
+/// a clean 502 or 504.
 pub(crate) struct Reply {
     pub(crate) status: StatusCode,
     pub(crate) content_type: Option<HeaderValue>,
@@ -63,6 +64,22 @@ impl OpenAi {
 
         let response = request.send().await?;
         let status = response.status();
+        // The provider rejected the server's own key. Its body can quote part
+        // of the key (OpenAI's does), and the client cannot fix it anyway.
+        if status == StatusCode::UNAUTHORIZED {
+            tracing::warn!(
+                upstream_status = 401,
+                "provider rejected the server's API key"
+            );
+            return Err(AppError::UpstreamAuthFailed);
+        }
+        // S0 cannot stream. A streamed reply is dropped unread, which closes
+        // the connection, so it is never buffered (Rule 4), whatever parser
+        // the provider used on a body the request check could not read.
+        if is_event_stream(response.headers()) {
+            tracing::warn!("provider answered with a stream; refused unread");
+            return Err(AppError::StreamingNotSupported);
+        }
         let content_type = response.headers().get(CONTENT_TYPE).cloned();
         let body = response.bytes().await?;
         Ok(Reply {
@@ -71,6 +88,16 @@ impl OpenAi {
             body,
         })
     }
+}
+
+/// True when the content-type is `text/event-stream`, the media type both
+/// providers stream with. Parameters and letter case are ignored.
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 /// `{base}/v1/chat/completions`, joined as text: `Url::join` would drop a
@@ -139,6 +166,23 @@ mod tests {
             "https://api.openai.com/#top",
         ] {
             assert!(chat_completions_url(base).is_err(), "{base:?}");
+        }
+    }
+
+    #[test]
+    fn event_stream_is_recognised_with_parameters_and_any_case() {
+        for (content_type, expected) in [
+            (Some("text/event-stream"), true),
+            (Some("text/event-stream; charset=utf-8"), true),
+            (Some("Text/Event-Stream"), true),
+            (Some("application/json"), false),
+            (None, false),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(content_type) = content_type {
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            }
+            assert_eq!(is_event_stream(&headers), expected, "{content_type:?}");
         }
     }
 

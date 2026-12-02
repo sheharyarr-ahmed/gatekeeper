@@ -28,6 +28,8 @@ pub enum AppError {
     RequestTooLarge,
     #[error("the upstream provider could not be reached")]
     UpstreamUnavailable,
+    #[error("the upstream provider rejected this gateway's API key")]
+    UpstreamAuthFailed,
     #[error("no API key is configured for this provider")]
     ProviderNotConfigured,
     /// The names of the dependencies that did not answer.
@@ -44,7 +46,7 @@ impl AppError {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::UpstreamUnavailable => StatusCode::BAD_GATEWAY,
+            Self::UpstreamUnavailable | Self::UpstreamAuthFailed => StatusCode::BAD_GATEWAY,
             Self::ProviderNotConfigured | Self::NotReady(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
         }
@@ -59,6 +61,7 @@ impl AppError {
             Self::MethodNotAllowed => "method_not_allowed",
             Self::RequestTooLarge => "request_too_large",
             Self::UpstreamUnavailable => "upstream_unavailable",
+            Self::UpstreamAuthFailed => "upstream_auth_failed",
             Self::ProviderNotConfigured => "provider_not_configured",
             Self::NotReady(_) => "not_ready",
             Self::UpstreamTimeout => "upstream_timeout",
@@ -123,6 +126,11 @@ mod tests {
                 AppError::UpstreamUnavailable,
                 StatusCode::BAD_GATEWAY,
                 "upstream_unavailable",
+            ),
+            (
+                AppError::UpstreamAuthFailed,
+                StatusCode::BAD_GATEWAY,
+                "upstream_auth_failed",
             ),
             (
                 AppError::ProviderNotConfigured,
