@@ -1,6 +1,6 @@
 # CLAUDE.md: Gatekeeper
 
-> Architecture of record and the session rules. Cap: 150 lines. Amend only on an architecture or convention change, or a change to how sessions run. Last amended: 2026-12-01.
+> Architecture of record and the session rules. Cap: 150 lines. Amend only on an architecture or convention change, or a change to how sessions run. Last amended: 2026-12-02.
 
 ## What this is
 
@@ -48,7 +48,7 @@ A Rust gateway in front of the OpenAI and Anthropic APIs: streaming passthrough,
 1. Provider API keys never leave the server: never in a response, a log line or an error body.
 2. Gatekeeper keys are stored as SHA-256 hashes only. The full key is shown once, at creation.
 3. Failover and retries happen only before the first byte reaches the client.
-4. Streams are forwarded chunk by chunk, never buffered.
+4. Streams are forwarded event by event as each event completes, never held longer than one event.
 5. Money is integer micro-dollars. Prices live in config with a date, never in code.
 6. Tests never call real providers. Upstreams are mocked with wiremock.
 

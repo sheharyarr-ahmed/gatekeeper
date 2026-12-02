@@ -1,18 +1,23 @@
 //! OpenAI's chat completions endpoint, called with the body unchanged.
 
+use std::time::Instant;
+
 use anyhow::anyhow;
 use axum::{
     body::Bytes,
     http::{
-        HeaderMap, HeaderValue, StatusCode,
+        HeaderValue,
         header::{AUTHORIZATION, CONTENT_TYPE},
     },
 };
 use secrecy::{ExposeSecret, SecretString};
-use tokio::time::Instant;
 
-use super::{Timeouts, read_whole, send};
-use crate::error::AppError;
+use super::{Reply, Timeouts, call};
+use crate::{
+    error::AppError,
+    stream::Protocol,
+    usage::{Exchange, Provider},
+};
 
 pub(crate) struct OpenAi {
     client: reqwest::Client,
@@ -21,15 +26,6 @@ pub(crate) struct OpenAi {
     /// "Sensitive". `None` when no key is configured.
     authorization: Option<HeaderValue>,
     timeouts: Timeouts,
-}
-
-/// The upstream's answer, read whole. S0 never reads a stream (see
-/// `chat_completions`), so a failure halfway through the reply still becomes
-/// a clean 502 or 504.
-pub(crate) struct Reply {
-    pub(crate) status: StatusCode,
-    pub(crate) content_type: Option<HeaderValue>,
-    pub(crate) body: Bytes,
 }
 
 impl OpenAi {
@@ -49,8 +45,10 @@ impl OpenAi {
 
     /// Sends `body` byte for byte with the server's key. Of the client's
     /// headers only `content-type` goes along; its `Authorization` never does.
+    /// `started` is when the request arrived, before its body was read.
     pub(crate) async fn chat_completions(
         &self,
+        started: Instant,
         content_type: Option<HeaderValue>,
         body: Bytes,
     ) -> Result<Reply, AppError> {
@@ -66,44 +64,10 @@ impl OpenAi {
         if let Some(content_type) = content_type {
             request = request.header(CONTENT_TYPE, content_type);
         }
-
-        let first_byte_deadline = Instant::now() + self.timeouts.first_byte;
-        let response = send(request, first_byte_deadline).await?;
-        let status = response.status();
-        // The provider rejected the server's own key. Its body can quote part
-        // of the key (OpenAI's does), and the client cannot fix it anyway.
-        if status == StatusCode::UNAUTHORIZED {
-            tracing::warn!(
-                upstream_status = 401,
-                "provider rejected the server's API key"
-            );
-            return Err(AppError::UpstreamAuthFailed);
-        }
-        // S0 cannot stream. A streamed reply is dropped unread, which closes
-        // the connection, so it is never buffered (Rule 4), whatever parser
-        // the provider used on a body the request check could not read.
-        if is_event_stream(response.headers()) {
-            tracing::warn!("provider answered with a stream; refused unread");
-            return Err(AppError::StreamingNotSupported);
-        }
-        let content_type = response.headers().get(CONTENT_TYPE).cloned();
-        let body = read_whole(response, first_byte_deadline, self.timeouts.idle).await?;
-        Ok(Reply {
-            status,
-            content_type,
-            body,
-        })
+        // Armed just before the request goes (review change 2).
+        let exchange = Exchange::start(Provider::OpenAi, started);
+        call(request, exchange, self.timeouts, Protocol::OpenAi).await
     }
-}
-
-/// True when the content-type is `text/event-stream`, the media type both
-/// providers stream with. Parameters and letter case are ignored.
-fn is_event_stream(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 /// `{base}/v1/chat/completions`, joined as text: `Url::join` would drop a
@@ -172,23 +136,6 @@ mod tests {
             "https://api.openai.com/#top",
         ] {
             assert!(chat_completions_url(base).is_err(), "{base:?}");
-        }
-    }
-
-    #[test]
-    fn event_stream_is_recognised_with_parameters_and_any_case() {
-        for (content_type, expected) in [
-            (Some("text/event-stream"), true),
-            (Some("text/event-stream; charset=utf-8"), true),
-            (Some("Text/Event-Stream"), true),
-            (Some("application/json"), false),
-            (None, false),
-        ] {
-            let mut headers = HeaderMap::new();
-            if let Some(content_type) = content_type {
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-            }
-            assert_eq!(is_event_stream(&headers), expected, "{content_type:?}");
         }
     }
 

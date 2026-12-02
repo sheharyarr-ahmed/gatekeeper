@@ -3,55 +3,50 @@
 use std::sync::Arc;
 
 use axum::{
-    body::{Body, Bytes},
+    body::Bytes,
     extract::{State, rejection::BytesRejection},
     http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
-    response::Response,
 };
 
 use super::guard::Guarded;
-use crate::{AppState, error::AppError};
+use crate::{AppState, error::AppError, upstream::Reply};
 
 /// Forwards the body unchanged and answers with the upstream's status,
-/// `content-type` and body. Gatekeeper's own errors use the JSON envelope.
-/// `Guarded` runs first: a foreign Host or a non-JSON body is refused before
-/// the body is read.
+/// `content-type` and body: a reply streamed as server-sent events is passed
+/// on event by event, any other is read whole first. Gatekeeper's own errors
+/// use the JSON envelope. `Guarded` runs first: a foreign Host or a non-JSON
+/// body is refused before the body is read.
 pub(super) async fn chat_completions(
-    _guarded: Guarded,
+    guarded: Guarded,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
-) -> Result<Response, AppError> {
+) -> Result<Reply, AppError> {
     let body = body.map_err(|rejection| match rejection.status() {
         StatusCode::PAYLOAD_TOO_LARGE => AppError::RequestTooLarge {
             limit_mib: state.openai_max_body_mib,
         },
         _ => AppError::InvalidRequestBody,
     })?;
-    // S1 replaces this refusal with the streaming path.
-    if asks_for_stream(&body) {
-        return Err(AppError::StreamingNotSupported);
-    }
-
-    let reply = state
+    state
         .openai
-        .chat_completions(headers.get(CONTENT_TYPE).cloned(), body)
-        .await?;
-
-    let mut response = Response::new(Body::from(reply.body));
-    *response.status_mut() = reply.status;
-    if let Some(content_type) = reply.content_type {
-        response.headers_mut().insert(CONTENT_TYPE, content_type);
-    }
-    Ok(response)
+        .chat_completions(guarded.started, headers.get(CONTENT_TYPE).cloned(), body)
+        .await
 }
 
 /// True when the body is a JSON object whose `stream` is `true`. With a
 /// repeated key the last one wins, as in Python's and Go's JSON parsers.
 /// Anything else (no `stream`, `false`, not JSON) is for the provider to judge.
-/// A body serde_json cannot read but the provider can (a leading BOM, a lone
-/// surrogate escape, nesting past 128 levels) gets through here; if the
-/// provider then streams, `upstream::openai` refuses the reply unread.
+/// Whether a reply is streamed follows the reply's content-type, not this
+/// flag, so a body serde_json cannot read but the provider can (a leading BOM,
+/// a lone surrogate escape, nesting past 128 levels) still streams.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the usage path reads the stream flag from a later commit"
+    )
+)]
 fn asks_for_stream(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .is_ok_and(|json| json.get("stream").and_then(serde_json::Value::as_bool) == Some(true))

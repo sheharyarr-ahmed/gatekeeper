@@ -1,17 +1,15 @@
 //! The OpenAI passthrough, against a wiremock upstream. No test calls a real
 //! provider (Rule 6).
 
-use std::{
-    io::{Read, Write},
-    net::TcpListener,
-    thread,
-    time::Duration,
-};
+use std::{sync::mpsc, time::Duration};
 
+use bytes::Bytes;
+use gatekeeper::config::Config;
 use reqwest::StatusCode;
+use serde_json::json;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{body_bytes, header, method, path},
+    matchers::{body_bytes, body_partial_json, header, method, path},
 };
 
 use crate::helpers::{
@@ -21,24 +19,93 @@ use crate::helpers::{
 
 const CHAT: &str = "/openai/v1/chat/completions";
 const REQUEST: &str = r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Say hi"}]}"#;
+/// A streaming request that already asks for usage, so Gatekeeper forwards it
+/// as it is.
+const STREAM_REQUEST: &str = r#"{"model":"gpt-4o-mini","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"Say hi"}]}"#;
 
-/// A provider that sends stream headers at once, then holds the body for ten
-/// seconds: a gateway that reads the reply would wait that long. wiremock
-/// cannot do this, as it sends each reply whole.
-fn slow_streaming_upstream() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a free local port");
-    let addr = listener.local_addr().expect("read the bound address");
-    thread::spawn(move || {
-        let Ok((mut socket, _)) = listener.accept() else {
-            return;
-        };
-        let mut request = [0; 64 * 1024];
-        let _ = socket.read(&mut request);
-        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n");
-        thread::sleep(Duration::from_secs(10));
-        let _ = socket.write_all(b"data: [DONE]\n\n");
-    });
-    format!("http://{addr}")
+const EVENT_1: &str = concat!(
+    r#"data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":null}]}"#,
+    "\n\n"
+);
+const EVENT_2: &str = concat!(
+    r#"data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"gpt-4o-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+    "\n\n"
+);
+const DONE: &str = "data: [DONE]\n\n";
+
+/// The head of a streamed reply, as OpenAI sends it: chunked, no length.
+const SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ntransfer-encoding: chunked\r\n\r\n";
+/// The chunk that ends a chunked body cleanly.
+const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
+/// A chunk that announces 64 bytes and stops after 12: sent last, it leaves
+/// the gateway inside a chunk when the connection closes.
+const BROKEN_CHUNK: &[u8] = b"40\r\ndata: {\"id\":";
+
+const STOPPED: &str = "the upstream provider stopped before the end of the stream";
+const WENT_QUIET: &str = "the upstream provider went quiet mid-stream";
+
+/// `bytes` as one chunk of a chunked body.
+fn chunk(bytes: impl AsRef<[u8]>) -> Vec<u8> {
+    let bytes = bytes.as_ref();
+    let mut chunk = format!("{:x}\r\n", bytes.len()).into_bytes();
+    chunk.extend_from_slice(bytes);
+    chunk.extend_from_slice(b"\r\n");
+    chunk
+}
+
+/// Settings whose OpenAI upstream follows `steps`, with the made-up key.
+fn scripted_config(steps: Vec<Step>) -> Config {
+    let mut config = test_config();
+    config.openai_base_url = scripted_upstream(steps);
+    config.openai_api_key = Some(TEST_PROVIDER_KEY.into());
+    config
+}
+
+/// The next piece of a streamed body, within 3 s; `None` at its end.
+async fn next_chunk(response: &mut reqwest::Response) -> Option<Bytes> {
+    tokio::time::timeout(Duration::from_secs(3), response.chunk())
+        .await
+        .expect("the next piece of the body within 3 s")
+        .expect("read the body")
+}
+
+/// Reads exactly `expected.len()` bytes of a streamed body and checks them.
+async fn assert_next_bytes(response: &mut reqwest::Response, expected: &str) {
+    let mut received = Vec::new();
+    while received.len() < expected.len() {
+        let piece = next_chunk(response).await.expect("more of the body");
+        received.extend_from_slice(&piece);
+    }
+    assert_eq!(String::from_utf8_lossy(&received), expected);
+}
+
+/// The whole body, within 3 s.
+async fn body_within_3s(response: reqwest::Response) -> Bytes {
+    tokio::time::timeout(Duration::from_secs(3), response.bytes())
+        .await
+        .expect("the whole body within 3 s")
+        .expect("read the body")
+}
+
+/// Asserts that `body` is `forwarded`, unchanged, then one Gatekeeper error
+/// event carrying `kind` and `message`, and nothing after it.
+fn assert_ends_with_error_event(body: &[u8], forwarded: &[u8], kind: &str, message: &str) {
+    let tail = String::from_utf8_lossy(&body[body.len().saturating_sub(400)..]);
+    assert!(
+        body.starts_with(forwarded),
+        "the upstream's bytes come first, unchanged; the body ends with {tail:?}"
+    );
+    let event = std::str::from_utf8(&body[forwarded.len()..]).expect("the error event is UTF-8");
+    let data = event
+        .strip_prefix("data: ")
+        .and_then(|rest| rest.strip_suffix("\n\n"))
+        .filter(|data| !data.contains('\n'))
+        .unwrap_or_else(|| panic!("one event with one data line: {event:?}"));
+    let data: serde_json::Value = serde_json::from_str(data).expect("the event's data is JSON");
+    assert_eq!(
+        data,
+        json!({ "error": { "type": kind, "message": message } })
+    );
 }
 
 async fn post_chat(app: &TestApp, body: impl Into<reqwest::Body>) -> reqwest::Response {
@@ -187,8 +254,16 @@ async fn slow_upstream_returns_504() {
 }
 
 #[tokio::test]
-async fn stream_true_returns_400_without_calling_upstream() {
-    let upstream = upstream_never_called().await;
+async fn stream_true_is_forwarded_and_streamed() {
+    let upstream = MockServer::start().await;
+    let stream = [EVENT_1, EVENT_2, DONE].concat();
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(json!({ "stream": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(stream.clone(), "text/event-stream"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
     let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
 
     let response = post_chat(
@@ -197,11 +272,9 @@ async fn stream_true_returns_400_without_calling_upstream() {
     )
     .await;
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        json_body(response).await["error"]["type"],
-        "streaming_not_supported"
-    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert_eq!(body_within_3s(response).await, stream.as_bytes());
 }
 
 #[tokio::test]
@@ -318,24 +391,23 @@ async fn steady_slow_reply_is_not_cut() {
 }
 
 #[tokio::test]
-async fn streamed_reply_is_refused_unread() {
-    let mut config = test_config();
-    config.openai_base_url = slow_streaming_upstream();
-    config.openai_api_key = Some(TEST_PROVIDER_KEY.into());
-    let app = TestApp::spawn_with(config).await;
-    // serde_json refuses the lone surrogate escape, so the request check
-    // cannot see "stream": true and the body goes upstream.
+async fn unreadable_stream_body_still_streams_unbuffered() {
+    let app = TestApp::spawn_with(scripted_config(vec![
+        Step::Send([SSE_HEAD, &chunk(EVENT_1)].concat()),
+        Step::Wait(Duration::from_secs(10)),
+        Step::Send([chunk(DONE).as_slice(), LAST_CHUNK].concat()),
+    ]))
+    .await;
+    // serde_json refuses the lone surrogate escape, so Gatekeeper cannot see
+    // "stream": true in the body. The reply's content-type decides.
     let body = r#"{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"Say hi \ud83d"}]}"#;
 
-    let response = tokio::time::timeout(Duration::from_secs(3), post_chat(&app, body))
+    let mut response = tokio::time::timeout(Duration::from_secs(3), post_chat(&app, body))
         .await
-        .expect("an answer within 3 s, while the upstream holds its stream for 10 s");
+        .expect("an answer within 3 s, while the upstream holds the rest of its stream for 10 s");
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        json_body(response).await["error"]["type"],
-        "streaming_not_supported"
-    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_next_bytes(&mut response, EVENT_1).await;
 }
 
 #[tokio::test]
@@ -365,4 +437,264 @@ async fn rejected_server_key_returns_502_without_the_provider_body() {
     );
     let body: serde_json::Value = serde_json::from_str(&body).expect("the body is JSON");
     assert_eq!(body["error"]["type"], "upstream_auth_failed");
+}
+
+#[tokio::test]
+async fn openai_first_chunk_reaches_the_client_before_the_upstream_finishes() {
+    let (open_gate, gate) = mpsc::channel();
+    let app = TestApp::spawn_with(scripted_config(vec![
+        Step::Send([SSE_HEAD, &chunk(EVENT_1)].concat()),
+        Step::Gate(gate),
+        Step::Send([chunk(EVENT_2), chunk(DONE), LAST_CHUNK.to_vec()].concat()),
+    ]))
+    .await;
+
+    // The upstream waits at its gate after event 1, and the gate opens only
+    // once the client has event 1. A gateway that held the reply would send
+    // nothing, and the 3 s limits fail the test.
+    let mut response =
+        tokio::time::timeout(Duration::from_secs(3), post_chat(&app, STREAM_REQUEST))
+            .await
+            .expect("the status within 3 s, while the upstream waits at its gate");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/event-stream; charset=utf-8"
+    );
+    assert_next_bytes(&mut response, EVENT_1).await;
+
+    open_gate.send(()).expect("the upstream waits at its gate");
+    assert_next_bytes(&mut response, &[EVENT_2, DONE].concat()).await;
+    assert!(
+        next_chunk(&mut response).await.is_none(),
+        "nothing after [DONE]"
+    );
+}
+
+#[tokio::test]
+async fn openai_stream_bytes_reach_the_client_unchanged() {
+    // A comment, CRLF and LF line ends, a data field over two lines, the
+    // usage chunk the client asked for, and the end: all byte for byte.
+    let stream = concat!(
+        ": keep-alive\n\n",
+        r#"data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hi"}}]}"#,
+        "\r\n\r\n",
+        r#"data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","#,
+        "\r\n",
+        r#"data: "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        "\n\n",
+        r#"data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}"#,
+        "\n\n",
+        "data: [DONE]\n\n",
+    );
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_bytes(STREAM_REQUEST))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream; charset=utf-8"),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
+
+    let response = post_chat(&app, STREAM_REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/event-stream; charset=utf-8"
+    );
+    assert_eq!(body_within_3s(response).await, stream.as_bytes());
+}
+
+#[tokio::test]
+async fn openai_break_mid_stream_ends_with_an_error_event() {
+    // The connection closes halfway through a chunk.
+    let app = TestApp::spawn_with(scripted_config(vec![Step::Send(
+        [SSE_HEAD, &chunk(EVENT_1), BROKEN_CHUNK].concat(),
+    )]))
+    .await;
+
+    let response = post_chat(&app, STREAM_REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_within_3s(response).await;
+    // The part of the broken event never reaches the client.
+    assert_ends_with_error_event(&body, EVENT_1.as_bytes(), "upstream_unavailable", STOPPED);
+}
+
+#[tokio::test]
+async fn openai_idle_upstream_mid_stream_ends_with_a_timeout_event() {
+    let mut config = scripted_config(vec![
+        Step::Send([SSE_HEAD, &chunk(EVENT_1)].concat()),
+        Step::Wait(Duration::from_secs(10)),
+    ]);
+    config.upstream_idle_timeout = Duration::from_millis(200);
+    let app = TestApp::spawn_with(config).await;
+
+    let response = post_chat(&app, STREAM_REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_within_3s(response).await;
+    assert_ends_with_error_event(&body, EVENT_1.as_bytes(), "upstream_timeout", WENT_QUIET);
+}
+
+#[tokio::test]
+async fn openai_steady_slow_stream_is_not_cut() {
+    // 20 events, 75 ms apart: 1.5 s in all, longer than either timeout, with
+    // every silence far shorter than the idle timeout.
+    let mut steps = vec![Step::Send(SSE_HEAD.to_vec())];
+    let mut stream = String::new();
+    for n in 0..20 {
+        let event = format!("data: {{\"id\":\"chatcmpl-steady\",\"n\":{n}}}\n\n");
+        steps.push(Step::Wait(Duration::from_millis(75)));
+        steps.push(Step::Send(chunk(&event)));
+        stream.push_str(&event);
+    }
+    steps.push(Step::Send([chunk(DONE).as_slice(), LAST_CHUNK].concat()));
+    stream.push_str(DONE);
+    let mut config = scripted_config(steps);
+    config.upstream_first_byte_timeout = Duration::from_secs(1);
+    config.upstream_idle_timeout = Duration::from_secs(1);
+    let app = TestApp::spawn_with(config).await;
+
+    let response = post_chat(&app, STREAM_REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_within_3s(response).await, stream.as_bytes());
+}
+
+#[tokio::test]
+async fn openai_stream_without_done_ends_with_an_error_event() {
+    // A clean end of the body, but no `data: [DONE]` before it.
+    let app = TestApp::spawn_with(scripted_config(vec![Step::Send(
+        [SSE_HEAD, &chunk(EVENT_1), &chunk(EVENT_2), LAST_CHUNK].concat(),
+    )]))
+    .await;
+
+    let response = post_chat(&app, STREAM_REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_within_3s(response).await;
+    assert_ends_with_error_event(
+        &body,
+        [EVENT_1, EVENT_2].concat().as_bytes(),
+        "upstream_unavailable",
+        STOPPED,
+    );
+}
+
+#[tokio::test]
+async fn openai_error_event_from_the_provider_passes_through_alone() {
+    // OpenAI reports a failure mid-stream with an error event and ends the
+    // stream there. The SDK raises it; a second error event from Gatekeeper
+    // would only bury it.
+    let error = concat!(
+        r#"data: {"error":{"message":"The server had an error while processing your request.","type":"server_error","param":null,"code":null}}"#,
+        "\n\n"
+    );
+    let app = TestApp::spawn_with(scripted_config(vec![Step::Send(
+        [SSE_HEAD, &chunk(EVENT_1), &chunk(error), LAST_CHUNK].concat(),
+    )]))
+    .await;
+
+    let response = post_chat(&app, STREAM_REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_within_3s(response).await,
+        [EVENT_1, error].concat().as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn upstream_failing_before_its_first_event_returns_502() {
+    for (case, reply) in [
+        ("broken inside event 1", [SSE_HEAD, BROKEN_CHUNK].concat()),
+        ("ended with no event", [SSE_HEAD, LAST_CHUNK].concat()),
+    ] {
+        let app = TestApp::spawn_with(scripted_config(vec![Step::Send(reply)])).await;
+
+        let response = post_chat(&app, STREAM_REQUEST).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{case}");
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(
+            json_body(response).await["error"]["type"],
+            "upstream_unavailable",
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn upstream_silent_before_its_first_event_returns_504() {
+    // Part of event 1 arrives, then nothing. The idle timeout stays at its
+    // default, so only the first-event deadline can answer in time.
+    let mut config = scripted_config(vec![
+        Step::Send([SSE_HEAD, &chunk(&EVENT_1.as_bytes()[..20])].concat()),
+        Step::Wait(Duration::from_secs(10)),
+    ]);
+    config.upstream_first_byte_timeout = Duration::from_millis(200);
+    let app = TestApp::spawn_with(config).await;
+
+    let response = tokio::time::timeout(Duration::from_secs(3), post_chat(&app, STREAM_REQUEST))
+        .await
+        .expect("an answer within 3 s, while the upstream stays quiet for 10 s");
+
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        json_body(response).await["error"]["type"],
+        "upstream_timeout"
+    );
+}
+
+#[tokio::test]
+async fn client_disconnect_closes_the_upstream_connection() {
+    let (report, closed) = mpsc::channel();
+    let app = TestApp::spawn_with(scripted_config(vec![
+        Step::Send([SSE_HEAD, &chunk(EVENT_1)].concat()),
+        Step::AwaitClose(report),
+    ]))
+    .await;
+    let mut response =
+        tokio::time::timeout(Duration::from_secs(3), post_chat(&app, STREAM_REQUEST))
+            .await
+            .expect("the status within 3 s");
+    assert_next_bytes(&mut response, EVENT_1).await;
+
+    // The upstream sends nothing more, so only the client leaving can make
+    // the gateway close the upstream.
+    drop(response);
+
+    let closed = tokio::task::spawn_blocking(move || closed.recv_timeout(Duration::from_secs(5)))
+        .await
+        .expect("join the waiting task")
+        .expect("the upstream reports within 5 s");
+    assert!(
+        closed,
+        "the gateway kept the upstream connection open after the client left"
+    );
+}
+
+#[tokio::test]
+async fn stream_cut_inside_an_oversized_event_ends_it_before_the_error_event() {
+    // Past the splitter's 1 MiB limit an event is passed on as it comes, so
+    // the client already has part of it when the upstream stops. The cut
+    // event is a comment: without the blank line that ends it, the error
+    // event would be read as more of the comment and never seen.
+    let oversized = [b": ".as_slice(), &vec![b'x'; 1024 * 1024 + 1]].concat();
+    let app = TestApp::spawn_with(scripted_config(vec![Step::Send(
+        [SSE_HEAD, &chunk(EVENT_1), &chunk(&oversized), LAST_CHUNK].concat(),
+    )]))
+    .await;
+
+    let response = post_chat(&app, STREAM_REQUEST).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_within_3s(response).await;
+    let forwarded = [EVENT_1.as_bytes(), &oversized, b"\n\n"].concat();
+    assert_ends_with_error_event(&body, &forwarded, "upstream_unavailable", STOPPED);
 }

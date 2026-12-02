@@ -1,6 +1,7 @@
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::SocketAddr,
+    sync::mpsc,
     thread,
     time::Duration,
 };
@@ -93,6 +94,11 @@ pub enum Step {
     Send(Vec<u8>),
     /// Do nothing for this long.
     Wait(Duration),
+    /// Wait until the test opens the gate: sends on it, or drops its end.
+    Gate(mpsc::Receiver<()>),
+    /// Wait up to 3 s for the gateway to close the connection, then report
+    /// whether it did.
+    AwaitClose(mpsc::Sender<bool>),
 }
 
 /// An upstream on a raw socket that reads one request whole, then answers by
@@ -114,10 +120,34 @@ pub fn scripted_upstream(steps: Vec<Step>) -> String {
                     }
                 }
                 Step::Wait(duration) => thread::sleep(duration),
+                Step::Gate(gate) => {
+                    let _ = gate.recv();
+                }
+                Step::AwaitClose(report) => {
+                    let _ = report.send(closed_within(&mut socket, Duration::from_secs(3)));
+                }
             }
         }
     });
     format!("http://{addr}")
+}
+
+/// True when the gateway closes the connection within `limit`: a read sees
+/// the end of the stream, or a reset.
+fn closed_within(socket: &mut std::net::TcpStream, limit: Duration) -> bool {
+    if socket.set_read_timeout(Some(limit)).is_err() {
+        return false;
+    }
+    let mut buffer = [0; 1024];
+    loop {
+        match socket.read(&mut buffer) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::ConnectionReset => return true,
+            // Timed out: the connection is still open.
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Reads one request: the head up to its blank line, then `content-length`

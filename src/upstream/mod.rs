@@ -4,10 +4,18 @@ pub(crate) mod openai;
 
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::{
+    body::{Body, Bytes},
+    http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse, Response},
+};
 use tokio::time::{Instant, timeout_at};
 
-use crate::error::AppError;
+use crate::{
+    error::AppError,
+    stream::{Forward, Protocol},
+    usage::{Exchange, Outcome},
+};
 
 /// Connect timeout for every upstream; the official OpenAI and Anthropic
 /// Python SDKs use the same 5 s.
@@ -30,15 +38,141 @@ pub(crate) fn http_client() -> reqwest::Result<reqwest::Client> {
 /// How long Gatekeeper waits on an upstream after connecting.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timeouts {
-    /// From sending the request to the first bytes of the reply's body.
+    /// From sending the request to the first bytes of the reply's body; for
+    /// a stream, to its first event.
     pub(crate) first_byte: Duration,
     /// The longest silence between two chunks of the reply after the first.
     pub(crate) idle: Duration,
 }
 
+/// The upstream's answer, as the client gets it: its status, its
+/// content-type and its body. Gatekeeper sends no other header.
+pub(crate) enum Reply {
+    /// Read whole before answering, so a failure midway is still a clean 502
+    /// or 504.
+    Whole {
+        status: StatusCode,
+        content_type: Option<HeaderValue>,
+        body: Bytes,
+    },
+    /// A stream whose first event has arrived; the rest is passed on as it
+    /// comes.
+    Stream {
+        status: StatusCode,
+        content_type: Option<HeaderValue>,
+        body: Forward,
+    },
+}
+
+impl Reply {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Whole { status, .. } | Self::Stream { status, .. } => *status,
+        }
+    }
+}
+
+impl IntoResponse for Reply {
+    fn into_response(self) -> Response {
+        let (status, content_type, body) = match self {
+            Self::Whole {
+                status,
+                content_type,
+                body,
+            } => (status, content_type, Body::from(body)),
+            Self::Stream {
+                status,
+                content_type,
+                body,
+            } => (status, content_type, Body::from_stream(body)),
+        };
+        let mut response = Response::new(body);
+        *response.status_mut() = status;
+        if let Some(content_type) = content_type {
+            response.headers_mut().insert(CONTENT_TYPE, content_type);
+        }
+        response
+    }
+}
+
+/// Sends `request` and answers with the upstream's reply. A reply with the
+/// content-type `text/event-stream` is streamed once its first event has
+/// arrived; any other is read whole. `exchange` is armed before the request
+/// goes, so it sees every ending, a cancelled handler included.
+pub(crate) async fn call(
+    request: reqwest::RequestBuilder,
+    mut exchange: Exchange,
+    timeouts: Timeouts,
+    protocol: Protocol,
+) -> Result<Reply, AppError> {
+    let first_byte_deadline = Instant::now() + timeouts.first_byte;
+    let reply = match answer(request, first_byte_deadline, timeouts, protocol).await {
+        Ok(reply) => reply,
+        Err(err) => {
+            exchange.fail(&err);
+            return Err(err);
+        }
+    };
+    exchange.set_status(reply.status());
+    Ok(match reply {
+        Reply::Whole { .. } => {
+            exchange.finish(Outcome::Completed);
+            reply
+        }
+        Reply::Stream {
+            status,
+            content_type,
+            mut body,
+        } => {
+            body.attach(exchange);
+            Reply::Stream {
+                status,
+                content_type,
+                body,
+            }
+        }
+    })
+}
+
+async fn answer(
+    request: reqwest::RequestBuilder,
+    first_byte_deadline: Instant,
+    timeouts: Timeouts,
+    protocol: Protocol,
+) -> Result<Reply, AppError> {
+    let response = send(request, first_byte_deadline).await?;
+    let status = response.status();
+    // The provider rejected the server's own key. Its body can quote part of
+    // the key (OpenAI's does), and the client cannot fix it anyway.
+    if status == StatusCode::UNAUTHORIZED {
+        tracing::warn!(
+            upstream_status = 401,
+            "provider rejected the server's API key"
+        );
+        return Err(AppError::UpstreamAuthFailed);
+    }
+    let content_type = response.headers().get(CONTENT_TYPE).cloned();
+    if is_event_stream(response.headers()) {
+        let mut body = Forward::new(response, protocol, timeouts.idle);
+        body.first_event(first_byte_deadline).await?;
+        Ok(Reply::Stream {
+            status,
+            content_type,
+            body,
+        })
+    } else {
+        let body = read_whole(response, first_byte_deadline, timeouts.idle).await?;
+        Ok(Reply::Whole {
+            status,
+            content_type,
+            body,
+        })
+    }
+}
+
 /// Sends `request`, waiting until `deadline` for the reply's status and
 /// headers. Running out is 504 `upstream_timeout`.
-pub(crate) async fn send(
+async fn send(
     request: reqwest::RequestBuilder,
     deadline: Instant,
 ) -> Result<reqwest::Response, AppError> {
@@ -51,7 +185,7 @@ pub(crate) async fn send(
 /// Reads a reply whole: its first chunk by `first_byte_deadline`, then each
 /// next chunk within `idle` of the one before. Running out of either is 504
 /// `upstream_timeout`; a reply that keeps coming is read to the end.
-pub(crate) async fn read_whole(
+async fn read_whole(
     mut response: reqwest::Response,
     first_byte_deadline: Instant,
     idle: Duration,
@@ -80,4 +214,36 @@ pub(crate) async fn read_whole(
 fn first_byte_timed_out() -> AppError {
     tracing::warn!("upstream sent nothing within the first-byte timeout");
     AppError::UpstreamTimeout
+}
+
+/// True when the content-type is `text/event-stream`, the media type both
+/// providers stream with. Parameters and letter case are ignored.
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_stream_is_recognised_with_parameters_and_any_case() {
+        for (content_type, expected) in [
+            (Some("text/event-stream"), true),
+            (Some("text/event-stream; charset=utf-8"), true),
+            (Some("Text/Event-Stream"), true),
+            (Some("application/json"), false),
+            (None, false),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(content_type) = content_type {
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            }
+            assert_eq!(is_event_stream(&headers), expected, "{content_type:?}");
+        }
+    }
 }

@@ -9,7 +9,7 @@
 //!   without a preflight can only send `text/plain`, a urlencoded form or
 //!   multipart.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use axum::{
     extract::FromRequestParts,
@@ -26,7 +26,11 @@ use crate::{AppState, error::AppError};
 /// Proof that a request passed both guards. Each provider handler takes it as
 /// its first argument, so it runs before the body is read. The 405 fallback
 /// never runs it.
-pub(crate) struct Guarded;
+pub(crate) struct Guarded {
+    /// When the guard ran: the request's arrival, before its body was read.
+    /// The exchange's latency is timed from here.
+    pub(crate) started: Instant,
+}
 
 impl FromRequestParts<Arc<AppState>> for Guarded {
     type Rejection = AppError;
@@ -35,6 +39,7 @@ impl FromRequestParts<Arc<AppState>> for Guarded {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
+        let started = Instant::now();
         let port = state.listen_port;
         // Only `Host` counts. After DNS rebinding the attacker's page is
         // same-origin, so it can set X-Forwarded-Host or Forwarded freely;
@@ -58,7 +63,7 @@ impl FromRequestParts<Arc<AppState>> for Guarded {
         if !parts.headers.get(CONTENT_TYPE).is_some_and(is_json) {
             return Err(AppError::UnsupportedMediaType);
         }
-        Ok(Self)
+        Ok(Self { started })
     }
 }
 

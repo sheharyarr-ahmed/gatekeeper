@@ -14,8 +14,6 @@ use serde_json::json;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
-    #[error("streaming is not supported yet: leave \"stream\" out or set it to false")]
-    StreamingNotSupported,
     #[error("the request body could not be read")]
     InvalidRequestBody,
     #[error(
@@ -45,9 +43,9 @@ pub enum AppError {
 }
 
 impl AppError {
-    fn status(&self) -> StatusCode {
+    pub(crate) fn status(&self) -> StatusCode {
         match self {
-            Self::StreamingNotSupported | Self::InvalidRequestBody => StatusCode::BAD_REQUEST,
+            Self::InvalidRequestBody => StatusCode::BAD_REQUEST,
             Self::HostNotAllowed => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
@@ -62,7 +60,6 @@ impl AppError {
     /// The machine-readable `type` in the envelope.
     fn kind(&self) -> &'static str {
         match self {
-            Self::StreamingNotSupported => "streaming_not_supported",
             Self::InvalidRequestBody => "invalid_request_body",
             Self::HostNotAllowed => "host_not_allowed",
             Self::NotFound => "not_found",
@@ -111,11 +108,6 @@ mod tests {
     #[tokio::test]
     async fn each_error_maps_to_its_status_and_type() {
         let cases = [
-            (
-                AppError::StreamingNotSupported,
-                StatusCode::BAD_REQUEST,
-                "streaming_not_supported",
-            ),
             (
                 AppError::InvalidRequestBody,
                 StatusCode::BAD_REQUEST,

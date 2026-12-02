@@ -7,15 +7,9 @@
 pub mod config;
 mod error;
 mod routes;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the splitter is used by the stream path from the next commit"
-    )
-)]
 mod stream;
 mod upstream;
+mod usage;
 
 use std::{sync::Arc, time::Duration};
 

@@ -5,10 +5,30 @@
 //! arrives, as the exact bytes the upstream sent: nothing waits for more than
 //! the rest of its own event (Rule 4). Fields are read from those same bytes
 //! when asked for, so forwarding never re-encodes anything.
+//!
+//! [`Forward`] is the body of a streamed reply. It passes each event on as the
+//! splitter hands it over, notices how the upstream stopped, and ends a stream
+//! the upstream left unfinished with one error event in the provider's format.
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    convert::Infallible,
+    future::poll_fn,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use bytes::{Bytes, BytesMut};
+use futures_core::Stream;
+use serde_json::json;
+use tokio::time::{Instant, Sleep, sleep, timeout_at};
+
+use crate::{
+    error::AppError,
+    usage::{Exchange, Outcome},
+};
 
 /// Largest event held whole. A bigger one is passed on in pieces as it
 /// arrives and never parsed; usage never rides in an event that size.
@@ -161,6 +181,12 @@ impl EventSplitter {
     /// Called once the upstream has ended. A stream whose lines end with a
     /// lone CR has its last event completed here, since the byte that could
     /// have been an LF never came.
+    /// True while an oversized event is being passed through: some of its
+    /// bytes have gone out, and its end has not arrived yet.
+    pub(crate) fn passing_through(&self) -> bool {
+        self.oversized
+    }
+
     pub(crate) fn finish(mut self) -> Leftover {
         if self.scan.end_after_cr {
             // A lone CR ended the last event's blank line, so it is complete.
@@ -184,6 +210,13 @@ impl Event {
     }
 
     /// The `event` field. The last one counts, as in the SSE specification.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the Anthropic stream reads event names from the next commit"
+        )
+    )]
     pub(crate) fn name(&self) -> Option<&[u8]> {
         self.fields()
             .filter(|(name, _)| *name == b"event")
@@ -245,6 +278,263 @@ fn lines(mut rest: &[u8]) -> impl Iterator<Item = &[u8]> {
         rest = &rest[end + line_end..];
         Some(line)
     })
+}
+
+/// Which provider's stream this is: how its last event and its own error
+/// events look, and how Gatekeeper's error event must look to its SDK.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Protocol {
+    /// Unnamed `data:` events, ending with `data: [DONE]`.
+    OpenAi,
+}
+
+/// Why Gatekeeper ends a stream with its own error event.
+#[derive(Clone, Copy, Debug)]
+enum StreamError {
+    /// The upstream broke off, or ended without its final event.
+    Unavailable,
+    /// The upstream went quiet past the idle timeout.
+    Timeout,
+}
+
+impl Protocol {
+    /// True for the upstream's own last event.
+    fn is_final(self, event: &Event) -> bool {
+        match self {
+            // The OpenAI SDK stops at data that starts with "[DONE]".
+            Self::OpenAi => event.data().is_some_and(|data| data.starts_with(b"[DONE]")),
+        }
+    }
+
+    /// True for an error event the provider sent itself.
+    fn is_error(self, event: &Event) -> bool {
+        match self {
+            // As the OpenAI SDK reads it: a JSON object with an `error` set.
+            Self::OpenAi => event.data().is_some_and(|data| {
+                serde_json::from_slice::<serde_json::Value>(&data)
+                    .is_ok_and(|json| json.get("error").is_some_and(|error| !error.is_null()))
+            }),
+        }
+    }
+
+    /// Gatekeeper's own error event, shaped so this provider's SDK raises it.
+    fn error_event(self, error: StreamError) -> Bytes {
+        let (kind, message) = match error {
+            StreamError::Unavailable => (
+                "upstream_unavailable",
+                "the upstream provider stopped before the end of the stream",
+            ),
+            StreamError::Timeout => (
+                "upstream_timeout",
+                "the upstream provider went quiet mid-stream",
+            ),
+        };
+        let error = json!({ "type": kind, "message": message });
+        match self {
+            Self::OpenAi => Bytes::from(format!("data: {}\n\n", json!({ "error": error }))),
+        }
+    }
+}
+
+type Upstream = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>;
+
+/// How the upstream's stream stopped.
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    /// It ended.
+    Ended,
+    /// Its connection broke.
+    Broke,
+    /// It went quiet past the idle timeout.
+    Idle,
+}
+
+/// The body of a streamed reply: the upstream's events, passed on one by one
+/// as each completes. Dropping it (hyper does when the client leaves) drops
+/// the upstream response, which closes that connection at once, so the
+/// provider stops generating tokens nobody will read.
+pub(crate) struct Forward {
+    /// `None` once the upstream has stopped.
+    upstream: Option<Upstream>,
+    /// `None` once the upstream has stopped.
+    splitter: Option<EventSplitter>,
+    protocol: Protocol,
+    idle: Duration,
+    /// Fires when the upstream has been quiet for `idle`; reset by each chunk.
+    idle_timer: Pin<Box<Sleep>>,
+    /// Bytes ready to go to the client, in order.
+    ready: VecDeque<Bytes>,
+    /// The upstream has sent at least one event (or a piece of one).
+    started: bool,
+    saw_final: bool,
+    last_event: Option<Event>,
+    /// Set when the upstream stops, until the ending is decided.
+    stopped: Option<Stop>,
+    /// The upstream stopped inside an event whose first bytes have gone out
+    /// (an oversized one), so the client's parser is still inside it.
+    inside_event: bool,
+    /// Learns how the stream ended. Attached once the stream is answered.
+    exchange: Option<Exchange>,
+}
+
+impl Forward {
+    pub(crate) fn new(response: reqwest::Response, protocol: Protocol, idle: Duration) -> Self {
+        Self {
+            upstream: Some(Box::pin(response.bytes_stream())),
+            splitter: Some(EventSplitter::new()),
+            protocol,
+            idle,
+            idle_timer: Box::pin(sleep(idle)),
+            ready: VecDeque::new(),
+            started: false,
+            saw_final: false,
+            last_event: None,
+            stopped: None,
+            inside_event: false,
+            exchange: None,
+        }
+    }
+
+    /// Reads the upstream until its first event has arrived, by `deadline`.
+    /// Gatekeeper sends its status and headers only after this, so a failure
+    /// before it is still a clean 502 or 504; it is also the "before the
+    /// first byte" line that S4's failover needs.
+    pub(crate) async fn first_event(&mut self, deadline: Instant) -> Result<(), AppError> {
+        while !self.started {
+            let Some(upstream) = self.upstream.as_mut() else {
+                tracing::warn!("upstream ended its stream before the first event");
+                return Err(AppError::UpstreamUnavailable);
+            };
+            match timeout_at(deadline, poll_fn(|cx| upstream.as_mut().poll_next(cx))).await {
+                Ok(Some(Ok(chunk))) => self.take_chunk(chunk),
+                Ok(Some(Err(err))) => return Err(err.into()),
+                Ok(None) => self.upstream_stopped(Stop::Ended),
+                Err(_) => {
+                    tracing::warn!("upstream sent no event within the first-byte timeout");
+                    return Err(AppError::UpstreamTimeout);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands the stream the exchange that learns how it ends.
+    pub(crate) fn attach(&mut self, exchange: Exchange) {
+        self.exchange = Some(exchange);
+    }
+
+    fn take_chunk(&mut self, chunk: Bytes) {
+        self.idle_timer.as_mut().reset(Instant::now() + self.idle);
+        let pieces = match self.splitter.as_mut() {
+            Some(splitter) => splitter.push(chunk),
+            None => return,
+        };
+        for piece in pieces {
+            self.take_piece(piece);
+        }
+    }
+
+    fn take_piece(&mut self, piece: Piece) {
+        self.started = true;
+        match piece {
+            Piece::Event(event) => {
+                self.saw_final |= self.protocol.is_final(&event);
+                self.ready.push_back(event.raw().clone());
+                self.last_event = Some(event);
+            }
+            Piece::Passthrough(bytes) => self.ready.push_back(bytes),
+        }
+    }
+
+    /// Drops the upstream, which closes its connection if it is still open,
+    /// and takes the last event if a lone CR completed it. A partial event
+    /// that has not gone out is dropped: half an event never reaches the
+    /// client.
+    fn upstream_stopped(&mut self, stop: Stop) {
+        self.upstream = None;
+        if let Some(splitter) = self.splitter.take() {
+            let passing_through = splitter.passing_through();
+            let leftover = splitter.finish();
+            self.inside_event = leftover.cut && passing_through;
+            if let Some(event) = leftover.event {
+                self.take_piece(Piece::Event(event));
+            }
+        }
+        self.stopped = Some(stop);
+    }
+
+    /// Decides how the stream ended once the upstream has stopped, and adds
+    /// Gatekeeper's error event when the upstream's own end is missing. An
+    /// error event the provider sent itself is left to speak for itself.
+    fn conclude(&mut self, stop: Stop) {
+        let outcome = if self.saw_final {
+            Outcome::Completed
+        } else if self
+            .last_event
+            .as_ref()
+            .is_some_and(|event| self.protocol.is_error(event))
+        {
+            Outcome::UpstreamErrorEvent
+        } else if let Stop::Idle = stop {
+            tracing::warn!("upstream went quiet past the idle timeout mid-stream");
+            self.push_error_event(StreamError::Timeout);
+            Outcome::StreamTimedOut
+        } else {
+            tracing::warn!(?stop, "upstream stopped before the end of its stream");
+            self.push_error_event(StreamError::Unavailable);
+            Outcome::StreamInterrupted
+        };
+        if let Some(exchange) = self.exchange.take() {
+            exchange.finish(outcome);
+        }
+    }
+
+    /// Queues Gatekeeper's error event. When the client's parser is inside an
+    /// event the upstream never finished, a blank line ends that event first,
+    /// so Gatekeeper's event is read on its own: without it, a cut comment
+    /// line would swallow the error event and the stream would end silently.
+    fn push_error_event(&mut self, error: StreamError) {
+        if self.inside_event {
+            self.ready.push_back(Bytes::from_static(b"\n\n"));
+        }
+        self.ready.push_back(self.protocol.error_event(error));
+    }
+}
+
+impl Stream for Forward {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // Every field is `Unpin` (the timer and the upstream are boxed), so
+        // the pinned stream can be used as a plain `&mut`.
+        let this = self.get_mut();
+        loop {
+            if let Some(bytes) = this.ready.pop_front() {
+                return Poll::Ready(Some(Ok(bytes)));
+            }
+            if let Some(stop) = this.stopped.take() {
+                this.conclude(stop);
+                continue;
+            }
+            let Some(upstream) = this.upstream.as_mut() else {
+                return Poll::Ready(None);
+            };
+            match upstream.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => this.take_chunk(chunk),
+                Poll::Ready(Some(Err(err))) => {
+                    tracing::warn!(error = ?err, "upstream stream broke");
+                    this.upstream_stopped(Stop::Broke);
+                }
+                Poll::Ready(None) => this.upstream_stopped(Stop::Ended),
+                // Nothing yet: wait for the next chunk or the idle timer,
+                // whichever comes first. Both have registered the waker.
+                Poll::Pending => match this.idle_timer.as_mut().poll(cx) {
+                    Poll::Ready(()) => this.upstream_stopped(Stop::Idle),
+                    Poll::Pending => return Poll::Pending,
+                },
+            }
+        }
+    }
 }
 
 #[cfg(test)]
