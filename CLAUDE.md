@@ -45,7 +45,7 @@ A Rust gateway in front of the OpenAI and Anthropic APIs: streaming passthrough,
 
 ## Rules that must not be broken
 
-1. Provider API keys never leave the server: never in a response, a log line or an error body.
+1. Provider keys and Gatekeeper keys never leave the server: never in a response (except the CLI's one-time print of a new key), a log line, an error body or a usage row. A client's Gatekeeper key never reaches an upstream.
 2. Gatekeeper keys are stored as SHA-256 hashes only. The full key is shown once, at creation.
 3. Failover and retries happen only before the first byte reaches the client.
 4. Streams are forwarded event by event as each event completes, never held longer than one event.
@@ -65,7 +65,7 @@ The conductor works in this folder on `main`. A lane works in `../gatekeeper-<ta
 
 ## Conventions
 
-- One crate. Modules: config, routes, auth, ratelimit, upstream, stream, cache, usage, metrics, telemetry, error.
+- One crate. Modules: config, routes, auth, keys, cli, ratelimit, upstream, stream, cache, usage, metrics, telemetry, error.
 - `thiserror` for errors inside the app, `anyhow` only at startup.
 - No test's assertion message ever formats a key, not even a made-up one. Messages give lengths, or yes and no.
 - Commits: one author, Sheharyar. No AI attribution in any commit message or PR body: no Co-Authored-By trailer, no "generated with/by" line, never naming an AI tool or model as author or helper. Provider and model names that describe the code (OpenAI, Anthropic, a model id in a fixture) are fine. Before every push, run `git log --format=%B <range> | grep -inE 'co-authored-by|generated (with|by)|claude code'`, fix any hit, and read each message. (Decision O2, scope clarified 2026-12-01.)

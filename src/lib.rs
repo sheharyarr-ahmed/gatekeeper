@@ -5,6 +5,7 @@
 //! The integration tests in `tests/api` serve the same router on a random
 //! local port, which is why this library target exists (decision O12).
 
+mod auth;
 pub mod cli;
 pub mod config;
 mod error;

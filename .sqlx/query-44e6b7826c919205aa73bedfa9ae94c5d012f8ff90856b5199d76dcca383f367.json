@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO usage_events (\n                provider, model, response_id, streamed, status, outcome,\n                input_tokens, output_tokens,\n                cache_read_input_tokens, cache_write_input_tokens,\n                cost_micro_usd, price_date, latency_ms, ttft_ms, team_id, key_id\n            )\n            VALUES (\n                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::date, $13, $14,\n                $15, $16\n            )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Int2",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text",
+        "Int4",
+        "Int4",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "44e6b7826c919205aa73bedfa9ae94c5d012f8ff90856b5199d76dcca383f367"
+}

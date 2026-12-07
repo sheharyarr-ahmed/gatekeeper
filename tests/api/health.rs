@@ -71,7 +71,8 @@ async fn healthz_stays_ok_when_dependencies_are_down() {
     )
     .into();
     config.redis_url = format!("redis://127.0.0.1:{}", closed_port().await).into();
-    let app = TestApp::spawn_with(config).await;
+    // Its Postgres is a closed port, so the gateway can have no key.
+    let app = TestApp::spawn_without_key(config).await;
 
     let response = app
         .client

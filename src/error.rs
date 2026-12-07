@@ -7,7 +7,7 @@
 
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header::WWW_AUTHENTICATE},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -40,6 +40,14 @@ pub enum AppError {
     NotReady(Vec<&'static str>),
     #[error("the upstream provider did not answer in time")]
     UpstreamTimeout,
+    #[error(
+        "this gateway needs an API key: send it as Authorization: Bearer <key> or as x-api-key"
+    )]
+    MissingApiKey,
+    #[error("the API key is not valid")]
+    InvalidApiKey,
+    #[error("the gateway cannot check API keys right now")]
+    KeyCheckUnavailable,
 }
 
 impl AppError {
@@ -54,6 +62,8 @@ impl AppError {
             Self::UpstreamUnavailable | Self::UpstreamAuthFailed => StatusCode::BAD_GATEWAY,
             Self::ProviderNotConfigured | Self::NotReady(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::MissingApiKey | Self::InvalidApiKey => StatusCode::UNAUTHORIZED,
+            Self::KeyCheckUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -71,6 +81,19 @@ impl AppError {
             Self::ProviderNotConfigured => "provider_not_configured",
             Self::NotReady(_) => "not_ready",
             Self::UpstreamTimeout => "upstream_timeout",
+            Self::MissingApiKey => "missing_api_key",
+            Self::InvalidApiKey => "invalid_api_key",
+            Self::KeyCheckUnavailable => "key_check_unavailable",
+        }
+    }
+
+    /// The `WWW-Authenticate` challenge a 401 carries: RFC 9110 requires one.
+    /// `error="invalid_token"` only when a key came, as RFC 6750 says.
+    fn challenge(&self) -> Option<&'static str> {
+        match self {
+            Self::MissingApiKey => Some(r#"Bearer realm="gatekeeper""#),
+            Self::InvalidApiKey => Some(r#"Bearer realm="gatekeeper", error="invalid_token""#),
+            _ => None,
         }
     }
 }
@@ -80,7 +103,13 @@ impl IntoResponse for AppError {
         let body = json!({
             "error": { "type": self.kind(), "message": self.to_string() }
         });
-        (self.status(), Json(body)).into_response()
+        let mut response = (self.status(), Json(body)).into_response();
+        if let Some(challenge) = self.challenge() {
+            response
+                .headers_mut()
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static(challenge));
+        }
+        response
     }
 }
 
@@ -161,6 +190,21 @@ mod tests {
                 StatusCode::GATEWAY_TIMEOUT,
                 "upstream_timeout",
             ),
+            (
+                AppError::MissingApiKey,
+                StatusCode::UNAUTHORIZED,
+                "missing_api_key",
+            ),
+            (
+                AppError::InvalidApiKey,
+                StatusCode::UNAUTHORIZED,
+                "invalid_api_key",
+            ),
+            (
+                AppError::KeyCheckUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "key_check_unavailable",
+            ),
         ];
         for (error, status, kind) in cases {
             let message = error.to_string();
@@ -168,6 +212,20 @@ mod tests {
 
             assert_eq!(response.status(), status, "{kind}");
             assert_eq!(response.headers()["content-type"], "application/json");
+            // Each 401 carries its challenge, and no other error carries one.
+            let challenge = match kind {
+                "missing_api_key" => Some(r#"Bearer realm="gatekeeper""#),
+                "invalid_api_key" => Some(r#"Bearer realm="gatekeeper", error="invalid_token""#),
+                _ => None,
+            };
+            assert_eq!(
+                response
+                    .headers()
+                    .get("www-authenticate")
+                    .map(|value| value.to_str().expect("an ASCII header")),
+                challenge,
+                "{kind}"
+            );
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .expect("read the body");

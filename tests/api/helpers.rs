@@ -13,16 +13,20 @@ use std::{
 use bytes::Bytes;
 use gatekeeper::{
     config::Config,
+    keys::{self, Limits},
     telemetry::{GATEWAY_LOG_DEFAULT, log_filter},
 };
-use secrecy::ExposeSecret;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use secrecy::{ExposeSecret, SecretString};
 use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::oneshot,
 };
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::fmt::MakeWriter;
+use uuid::Uuid;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
 /// Appended to assertions that need the local stack, so a red test says how
@@ -65,18 +69,70 @@ pub fn config_with_anthropic_upstream(upstream: &MockServer) -> Config {
     }
 }
 
-/// A gateway serving on a random local port, and a client to call it.
+/// The limits of the key a test gateway's client sends: the highest a key
+/// may have, so no test meets them by accident.
+const TEST_KEY_LIMITS: Limits = Limits {
+    per_minute: Some(60_000_000),
+    burst: Some(1_000_000),
+};
+
+/// A gateway serving on a random local port, and clients to call it.
 pub struct TestApp {
     pub addr: SocketAddr,
+    /// Sends the gateway's test key as `Authorization: Bearer`, when it was
+    /// made with one.
     pub client: reqwest::Client,
+    /// Sends no key: for the tests that send none, or a key header of their
+    /// own. A reqwest default header cannot be taken off one request.
+    pub keyless: reqwest::Client,
+    key: Option<TestKey>,
+}
+
+/// The key a test gateway's client sends, and who it belongs to.
+pub struct TestKey {
+    pub value: SecretString,
+    pub team_id: Uuid,
+    pub key_id: Uuid,
 }
 
 impl TestApp {
+    /// A gateway with no key of its own, for the routes that need none.
     pub async fn spawn() -> Self {
-        Self::spawn_with(test_config()).await
+        Self::spawn_without_key(test_config()).await
     }
 
-    pub async fn spawn_with(mut config: Config) -> Self {
+    /// A gateway whose client sends a key. The gateway's database is
+    /// migrated first, then given a team and a key with the highest limits.
+    /// sqlx holds an advisory lock while it migrates, so this is safe beside
+    /// the gateway's own migration.
+    pub async fn spawn_with(config: Config) -> Self {
+        let db = pool_for(config.database_url.expose_secret());
+        sqlx::migrate!()
+            .run(&db)
+            .await
+            .unwrap_or_else(|err| panic!("could not migrate: {err}. {START_THE_STACK}"));
+        let team = unique("team");
+        let team_id = keys::create_team(&db, &team)
+            .await
+            .expect("make the test team");
+        let created = keys::create_key(&db, &team, TEST_KEY_LIMITS)
+            .await
+            .expect("make the test key");
+        db.close().await;
+        let key = TestKey {
+            value: created.key,
+            team_id,
+            key_id: created.id,
+        };
+        Self::serve(config, Some(key)).await
+    }
+
+    /// A gateway with no key, whose database need not answer.
+    pub async fn spawn_without_key(config: Config) -> Self {
+        Self::serve(config, None).await
+    }
+
+    async fn serve(mut config: Config, key: Option<TestKey>) -> Self {
         // Bound before the server task starts, so requests queue on the
         // socket instead of racing the startup. Bound before the gateway is
         // built too, so it knows its real port: the Host guard accepts only
@@ -92,12 +148,37 @@ impl TestApp {
                 .await
                 .expect("serve the test gateway");
         });
+        let mut headers = HeaderMap::new();
+        if let Some(key) = &key {
+            let mut value = HeaderValue::try_from(format!("Bearer {}", key.value.expose_secret()))
+                .expect("a key is a valid header value");
+            // So a debug print of the client shows "Sensitive".
+            value.set_sensitive(true);
+            headers.insert(AUTHORIZATION, value);
+        }
         // No proxy: a proxy set in the environment must not see test traffic.
         let client = reqwest::Client::builder()
             .no_proxy()
+            .default_headers(headers)
             .build()
             .expect("build the test client");
-        Self { addr, client }
+        let keyless = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build the keyless test client");
+        Self {
+            addr,
+            client,
+            keyless,
+            key,
+        }
+    }
+
+    /// The key the client sends.
+    pub fn key(&self) -> &TestKey {
+        self.key
+            .as_ref()
+            .expect("this test gateway was made with a key")
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -176,6 +257,8 @@ pub enum Step {
     /// Wait up to 3 s for the gateway to close the connection, then report
     /// whether it did.
     AwaitClose(mpsc::Sender<bool>),
+    /// Tell the test that every step before this one has run.
+    Signal(oneshot::Sender<()>),
 }
 
 /// An upstream on a raw socket that reads one request whole, then answers by
@@ -202,6 +285,9 @@ pub fn scripted_upstream(steps: Vec<Step>) -> String {
                 }
                 Step::AwaitClose(report) => {
                     let _ = report.send(closed_within(&mut socket, Duration::from_secs(3)));
+                }
+                Step::Signal(signal) => {
+                    let _ = signal.send(());
                 }
             }
         }
@@ -384,6 +470,9 @@ pub struct UsageRow {
     pub price_date: Option<String>,
     pub latency_ms: i32,
     pub ttft_ms: Option<i32>,
+    /// `NULL` only on rows from before S2.
+    pub team_id: Option<Uuid>,
+    pub key_id: Option<Uuid>,
 }
 
 /// Which column a test finds its row by.
@@ -398,7 +487,7 @@ macro_rules! select_usage_where {
         concat!(
             "SELECT provider, model, response_id, streamed, status, outcome, ",
             "input_tokens, output_tokens, cache_read_input_tokens, cache_write_input_tokens, ",
-            "cost_micro_usd, price_date::text AS price_date, latency_ms, ttft_ms ",
+            "cost_micro_usd, price_date::text AS price_date, latency_ms, ttft_ms, team_id, key_id ",
             "FROM usage_events WHERE ",
             $column,
             " = $1 ORDER BY id"
@@ -439,14 +528,26 @@ pub async fn the_usage_row(db: &PgPool, by: By, value: &str) -> UsageRow {
     rows.remove(0)
 }
 
-/// Sends `request` (head and body) on a new connection, waits `wait`, and
-/// closes the connection without reading the answer: a client that leaves
-/// before the reply starts.
-pub async fn send_and_leave(app: &TestApp, request: &[u8], wait: Duration) {
+/// Sends `request` (head and body) on a new connection, waits until the
+/// scripted upstream reaches its `Step::Signal`, then `wait` more, and closes
+/// the connection without reading the answer: a client that leaves before
+/// the reply starts. The signal, not a fixed wait, says the request went
+/// upstream: the key check in front of the upstream call opens a Postgres
+/// connection on a new app, which can outlast any fixed wait in a full run.
+pub async fn send_and_leave(
+    app: &TestApp,
+    request: &[u8],
+    upstream_answered: oneshot::Receiver<()>,
+    wait: Duration,
+) {
     let mut socket = TcpStream::connect(app.addr)
         .await
         .expect("connect to the gateway");
     socket.write_all(request).await.expect("send the request");
+    tokio::time::timeout(Duration::from_secs(5), upstream_answered)
+        .await
+        .expect("the request reaches the upstream within 5 s")
+        .expect("the upstream signals");
     tokio::time::sleep(wait).await;
 }
 
@@ -509,10 +610,14 @@ pub fn capture_logs() -> (Captured, DefaultGuard) {
 }
 
 /// A JSON POST to `path` with `body`, written out by hand for
-/// [`send_and_leave`] and [`raw_status`].
+/// [`send_and_leave`] and [`raw_status`]. It carries the gateway's test key,
+/// as the client does, when the gateway has one.
 pub fn raw_post(app: &TestApp, path: &str, headers: &str, body: &str) -> String {
+    let authorization = app.key.as_ref().map_or_else(String::new, |key| {
+        format!("authorization: Bearer {}\r\n", key.value.expose_secret())
+    });
     format!(
-        "POST {path} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\n{authorization}{headers}content-length: {}\r\n\r\n{body}",
         app.addr,
         body.len()
     )

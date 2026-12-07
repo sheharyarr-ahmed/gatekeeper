@@ -17,8 +17,8 @@ use crate::{AppState, error::AppError, upstream::Reply, usage::openai::prepare};
 /// ask for usage is asked for it, and the usage chunk that brings is kept from
 /// the client, which gets the stream it asked for (S1 answer 3); any other
 /// body goes byte for byte. Gatekeeper's own errors use the JSON envelope.
-/// `Guarded` runs first: a foreign Host or a non-JSON body is refused before
-/// the body is read.
+/// `Guarded` runs first: a foreign Host, a non-JSON body, or a missing or
+/// invalid key is refused before the body is read.
 pub(super) async fn chat_completions(
     guarded: Guarded,
     State(state): State<Arc<AppState>>,
@@ -30,6 +30,7 @@ pub(super) async fn chat_completions(
         .openai
         .chat_completions(
             guarded.started,
+            guarded.caller,
             headers.get(CONTENT_TYPE).cloned(),
             prepare(body),
         )

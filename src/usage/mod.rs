@@ -22,6 +22,7 @@ use serde_json::value::RawValue;
 
 use self::writer::{Finished, Sink};
 use crate::{
+    auth::Caller,
     error::AppError,
     stream::{Event, Protocol},
 };
@@ -353,6 +354,9 @@ pub(crate) struct Exchange {
     provider: Provider,
     /// When the request arrived, before its body was read.
     started: Instant,
+    /// Whose key the request carried: its team and key go in the row and
+    /// the log line.
+    caller: Caller,
     /// What the request said that the row needs.
     request: RequestFacts,
     /// The upstream answered with an event stream.
@@ -372,12 +376,14 @@ impl Exchange {
     pub(crate) fn start(
         provider: Provider,
         started: Instant,
+        caller: Caller,
         request: RequestFacts,
         sink: Sink,
     ) -> Self {
         Self {
             provider,
             started,
+            caller,
             request,
             streamed: false,
             status: None,
@@ -426,6 +432,8 @@ impl Drop for Exchange {
             .map(|first| first.saturating_duration_since(self.started));
         tracing::info!(
             provider = self.provider.as_str(),
+            team_id = %self.caller.team_id,
+            key_id = %self.caller.key_id,
             status,
             outcome = outcome.as_str(),
             latency_ms = whole_millis(latency),
@@ -438,6 +446,7 @@ impl Drop for Exchange {
         );
         self.sink.send(Finished {
             provider: self.provider,
+            caller: self.caller,
             streamed: self.streamed,
             status,
             outcome,
@@ -457,7 +466,7 @@ fn whole_millis(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usage::writer::test_sink;
+    use crate::{auth::TEST_CALLER, usage::writer::test_sink};
 
     #[test]
     fn an_exchange_nobody_finished_is_recorded_as_a_client_that_left() {
@@ -467,7 +476,13 @@ mod tests {
             surcharge: None,
             readable: true,
         };
-        let mut exchange = Exchange::start(Provider::OpenAi, Instant::now(), request.clone(), sink);
+        let mut exchange = Exchange::start(
+            Provider::OpenAi,
+            Instant::now(),
+            TEST_CALLER,
+            request.clone(),
+            sink,
+        );
         exchange.set_streamed();
         drop(exchange);
         let record = finished.try_recv().expect("one record");
@@ -475,6 +490,10 @@ mod tests {
         assert_eq!(record.status, None);
         assert!(record.streamed);
         assert_eq!(record.request, request);
+        assert_eq!(
+            record.caller, TEST_CALLER,
+            "the caller travels with the record"
+        );
         assert!(finished.try_recv().is_err(), "only one record");
     }
 
@@ -484,6 +503,7 @@ mod tests {
         let exchange = Exchange::start(
             Provider::Anthropic,
             Instant::now(),
+            TEST_CALLER,
             RequestFacts::default(),
             sink,
         );

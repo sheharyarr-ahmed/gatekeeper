@@ -2,25 +2,26 @@
 //! compose Postgres. Each test tags its reply's id or its request's model
 //! with a value no other test uses, and finds its row by it.
 
-use std::{
-    sync::mpsc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::mpsc, time::Duration};
 
-use gatekeeper::config::Config;
+use gatekeeper::{
+    config::Config,
+    keys::{self, Limits},
+};
 use reqwest::StatusCode;
 use secrecy::ExposeSecret;
 use sqlx::AssertSqlSafe;
+use tokio::sync::oneshot;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
 
 use crate::helpers::{
-    By, SSE_HEAD, START_THE_STACK, Step, TEST_PROVIDER_KEY, TestApp, body_within_3s, chunk,
-    closed_port, config_with_anthropic_upstream, config_with_upstream, next_chunk, pool_for,
-    raw_post, raw_status, scripted_upstream, send_and_leave, test_config, test_db, the_usage_row,
-    unique,
+    By, SSE_HEAD, Step, TEST_PROVIDER_KEY, TestApp, body_within_3s, chunk, closed_port,
+    config_with_anthropic_upstream, config_with_upstream, fresh_db, json_body, next_chunk,
+    pool_for, raw_post, raw_status, scripted_upstream, send_and_leave, test_config, test_db,
+    the_usage_row, unique, upstream_never_called,
 };
 
 const CHAT: &str = "/openai/v1/chat/completions";
@@ -427,7 +428,12 @@ async fn client_disconnect_before_first_event_writes_a_row() {
     let model = unique("model-left-before-the-first-event");
     // The upstream answers with stream headers, then holds its first event.
     let (release, gate) = mpsc::channel();
-    let upstream = scripted_upstream(vec![Step::Send(SSE_HEAD.to_vec()), Step::Gate(gate)]);
+    let (answered, upstream_answered) = oneshot::channel();
+    let upstream = scripted_upstream(vec![
+        Step::Send(SSE_HEAD.to_vec()),
+        Step::Signal(answered),
+        Step::Gate(gate),
+    ]);
     let config = Config {
         openai_base_url: upstream,
         openai_api_key: Some(TEST_PROVIDER_KEY.into()),
@@ -436,7 +442,13 @@ async fn client_disconnect_before_first_event_writes_a_row() {
     let app = TestApp::spawn_with(config).await;
 
     let request = raw_post(&app, CHAT, "", &chat_request(&model, true));
-    send_and_leave(&app, request.as_bytes(), Duration::from_millis(500)).await;
+    send_and_leave(
+        &app,
+        request.as_bytes(),
+        upstream_answered,
+        Duration::from_millis(500),
+    )
+    .await;
 
     // The exchange guard was armed before the request went, so the row is
     // written although no response stream ever existed (review change 2).
@@ -457,7 +469,12 @@ async fn client_disconnect_while_a_whole_reply_is_read_writes_a_row() {
     let (release, gate) = mpsc::channel();
     let head =
         b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{\"id\":";
-    let upstream = scripted_upstream(vec![Step::Send(head.to_vec()), Step::Gate(gate)]);
+    let (answered, upstream_answered) = oneshot::channel();
+    let upstream = scripted_upstream(vec![
+        Step::Send(head.to_vec()),
+        Step::Signal(answered),
+        Step::Gate(gate),
+    ]);
     let config = Config {
         openai_base_url: upstream,
         openai_api_key: Some(TEST_PROVIDER_KEY.into()),
@@ -466,7 +483,13 @@ async fn client_disconnect_while_a_whole_reply_is_read_writes_a_row() {
     let app = TestApp::spawn_with(config).await;
 
     let request = raw_post(&app, CHAT, "", &chat_request(&model, false));
-    send_and_leave(&app, request.as_bytes(), Duration::from_millis(500)).await;
+    send_and_leave(
+        &app,
+        request.as_bytes(),
+        upstream_answered,
+        Duration::from_millis(500),
+    )
+    .await;
 
     let row = the_usage_row(&test_db(), By::Model, &model).await;
     assert_eq!(
@@ -479,16 +502,52 @@ async fn client_disconnect_while_a_whole_reply_is_read_writes_a_row() {
 }
 
 #[tokio::test]
-async fn postgres_down_still_streams_the_full_reply() {
-    let events = openai_events(&unique("chatcmpl"), "test-gpt");
-    let upstream = openai_upstream(200, events.concat(), "text/event-stream").await;
+async fn postgres_down_returns_503_without_calling_upstream() {
+    let upstream = upstream_never_called().await;
     let mut config = config_with_upstream(&upstream);
     config.database_url = format!(
         "postgres://gatekeeper:gatekeeper@127.0.0.1:{}/gatekeeper",
         closed_port().await
     )
     .into();
+    let app = TestApp::spawn_without_key(config).await;
+    // In the key's format, so the gateway has to look it up.
+    let key = keys::generate();
+
+    let response = app
+        .keyless
+        .post(app.url(CHAT))
+        .header("content-type", "application/json")
+        .bearer_auth(key.expose_secret())
+        .body(chat_request("test-gpt", true))
+        .send()
+        .await
+        .expect("send the request");
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        json_body(response).await["error"]["type"],
+        "key_check_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn a_stuck_usage_write_never_holds_a_reply() {
+    // Its own database, so the lock below holds up no other test's rows.
+    let (name, url) = fresh_db().await;
+    let id = unique("chatcmpl");
+    let events = openai_events(&id, "test-gpt");
+    let upstream = openai_upstream(200, events.concat(), "text/event-stream").await;
+    let mut config = config_with_upstream(&upstream);
+    config.database_url = url.clone().into();
     let app = TestApp::spawn_with(config).await;
+    // An open transaction holds the usage table, so the row's INSERT waits.
+    let own = pool_for(&url);
+    let mut lock = own.begin().await.expect("begin a transaction");
+    sqlx::query("LOCK TABLE usage_events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .expect("lock the usage table");
 
     let response = post(&app, CHAT, chat_request("test-gpt", true)).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -497,28 +556,55 @@ async fn postgres_down_still_streams_the_full_reply() {
     // Every event but the usage chunk Gatekeeper asked for itself.
     let expected = [&events[0], &events[1], &events[2], &events[4]].map(String::as_str);
     assert_eq!(String::from_utf8_lossy(&body), expected.concat());
+    // The row was waiting, not lost: it lands once the lock goes.
+    lock.rollback().await.expect("release the lock");
+    let row = the_usage_row(&own, By::ResponseId, &id).await;
+    assert_eq!(row.outcome, "completed");
+
+    own.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
+        .execute(&test_db())
+        .await
+        .expect("drop the test database");
+}
+
+#[tokio::test]
+async fn usage_rows_name_their_team_and_key() {
+    let db = test_db();
+    let id = unique("chatcmpl");
+    let upstream = openai_upstream(200, openai_reply(&id, "test-gpt"), "application/json").await;
+    let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
+    let anthropic_id = unique("msg");
+    let anthropic = anthropic_upstream(anthropic_reply(&anthropic_id), "application/json").await;
+    let anthropic_app = TestApp::spawn_with(config_with_anthropic_upstream(&anthropic)).await;
+
+    let response = post(&app, CHAT, chat_request("test-gpt", false)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body_within_3s(response).await;
+    let response = post(&anthropic_app, MESSAGES, messages_request(false)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body_within_3s(response).await;
+
+    let row = the_usage_row(&db, By::ResponseId, &id).await;
+    assert_eq!(
+        (row.team_id, row.key_id),
+        (Some(app.key().team_id), Some(app.key().key_id))
+    );
+    let row = the_usage_row(&db, By::ResponseId, &anthropic_id).await;
+    assert_eq!(
+        (row.team_id, row.key_id),
+        (
+            Some(anthropic_app.key().team_id),
+            Some(anthropic_app.key().key_id)
+        )
+    );
 }
 
 #[tokio::test]
 async fn refused_requests_write_no_row() {
     // Its own database, so the count below sees only this test's rows
     // (review change 4).
-    let admin = test_db();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the clock is past 1970")
-        .as_nanos();
-    let name = format!("gatekeeper_test_{}_{nanos}", std::process::id());
-    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&admin)
-        .await
-        .unwrap_or_else(|err| panic!("create {name}: {err}. {START_THE_STACK}"));
-    let compose_url = Config::default().database_url;
-    let (server, _) = compose_url
-        .expose_secret()
-        .rsplit_once('/')
-        .expect("a database URL ends with the database name");
-    let url = format!("{server}/{name}");
+    let (name, url) = fresh_db().await;
 
     let id = unique("chatcmpl");
     let upstream = openai_upstream(200, openai_reply(&id, "test-gpt"), "application/json").await;
@@ -526,13 +612,47 @@ async fn refused_requests_write_no_row() {
     config.database_url = url.clone().into();
     config.openai_max_body_mib = 1;
     let app = TestApp::spawn_with(config).await;
+    let own = pool_for(&url);
+    // A key no database holds, and a key of this database that was revoked.
+    let unknown = keys::generate();
+    let team = unique("team");
+    keys::create_team(&own, &team)
+        .await
+        .expect("make a second team");
+    let revoked = keys::create_key(&own, &team, Limits::default())
+        .await
+        .expect("make a second key");
+    keys::revoke(&own, revoked.id)
+        .await
+        .expect("revoke the second key");
 
     // Gatekeeper's own refusals, none of which reaches a provider: a foreign
-    // Host, a body that is not JSON, a body over the limit, an Anthropic
-    // route with no key configured, and a body that cannot be read.
+    // Host, a body that is not JSON, no Gatekeeper key, an unknown key, a
+    // revoked key, a body over the limit, an Anthropic route with no
+    // provider key configured, and a body that cannot be read.
     let request = chat_request("test-gpt", false);
     let foreign = format!("evil.example:{}", app.addr.port());
+    let keyless = |key: Option<&str>| {
+        let request = app
+            .keyless
+            .post(app.url(CHAT))
+            .header("content-type", "application/json")
+            .body(chat_request("test-gpt", false));
+        match key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
+        }
+    };
     let refusals = [
+        (keyless(None), StatusCode::UNAUTHORIZED),
+        (
+            keyless(Some(unknown.expose_secret())),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            keyless(Some(revoked.key.expose_secret())),
+            StatusCode::UNAUTHORIZED,
+        ),
         (
             app.client
                 .post(app.url(CHAT))
@@ -579,7 +699,6 @@ async fn refused_requests_write_no_row() {
     let response = post(&app, CHAT, request).await;
     assert_eq!(response.status(), StatusCode::OK);
     body_within_3s(response).await;
-    let own = pool_for(&url);
     the_usage_row(&own, By::ResponseId, &id).await;
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM usage_events")
         .fetch_one(&own)
@@ -589,7 +708,7 @@ async fn refused_requests_write_no_row() {
 
     own.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
-        .execute(&admin)
+        .execute(&test_db())
         .await
         .expect("drop the test database");
 }

@@ -116,10 +116,10 @@ async fn client_authorization_is_never_forwarded() {
         .await;
     let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
 
+    // The client sends its Gatekeeper key as `Authorization: Bearer`.
     app.client
         .post(app.url(CHAT))
         .header("content-type", "application/json")
-        .header("authorization", "Bearer sk-client-key-must-not-travel")
         .header("x-client-header", "must-not-travel")
         .body(REQUEST)
         .send()
@@ -137,7 +137,12 @@ async fn client_authorization_is_never_forwarded() {
         .iter()
         .map(|value| value.to_str().expect("an ASCII header"))
         .collect();
-    assert_eq!(authorizations, [format!("Bearer {TEST_PROVIDER_KEY}")]);
+    // `assert!`, not `assert_eq!`: a failure must not print the values, which
+    // could hold the Gatekeeper key.
+    assert!(
+        authorizations == [format!("Bearer {TEST_PROVIDER_KEY}")],
+        "the upstream gets the server's key, and only it"
+    );
     assert!(
         headers.get("x-client-header").is_none(),
         "only content-type crosses from the client"

@@ -1,8 +1,12 @@
-//! The O13 guards on the provider routes. Until S2's keys, any web page the
-//! browser opens can send requests to the gateway on 127.0.0.1. These checks
-//! refuse the two kinds a page can send without a CORS preflight, and they
-//! run before the body is read, so a refused request never reaches an
-//! upstream:
+//! What every provider route checks before it reads the body, in order: the
+//! O13 guards, then the Gatekeeper key. A refused request never reaches an
+//! upstream and never writes a usage row.
+//!
+//! The key is what stops a web page from spending: a page cannot add
+//! `Authorization` or `x-api-key` without a CORS preflight, which the gateway
+//! never grants, and after DNS rebinding it still has no key. The O13 guards
+//! stay first, as defence in depth. They refuse the two kinds of request a
+//! page can send without a preflight:
 //! - a `Host` other than this gateway's own loopback name and port, which is
 //!   what a page sends after DNS rebinding;
 //! - a `content-type` other than `application/json`: a form or a fetch
@@ -21,15 +25,21 @@ use axum::{
     },
 };
 
-use crate::{AppState, error::AppError};
+use crate::{
+    AppState,
+    auth::{self, Caller},
+    error::AppError,
+};
 
-/// Proof that a request passed both guards. Each provider handler takes it as
-/// its first argument, so it runs before the body is read. The 405 fallback
-/// never runs it.
+/// Proof that a request passed the guards and carried a valid key. Each
+/// provider handler takes it as its first argument, so it runs before the
+/// body is read. The 405 fallback never runs it.
 pub(crate) struct Guarded {
     /// When the guard ran: the request's arrival, before its body was read.
     /// The exchange's latency is timed from here.
     pub(crate) started: Instant,
+    /// Whose key the request carried.
+    pub(crate) caller: Caller,
 }
 
 impl FromRequestParts<Arc<AppState>> for Guarded {
@@ -63,7 +73,8 @@ impl FromRequestParts<Arc<AppState>> for Guarded {
         if !parts.headers.get(CONTENT_TYPE).is_some_and(is_json) {
             return Err(AppError::UnsupportedMediaType);
         }
-        Ok(Self { started })
+        let caller = auth::check(&parts.headers, &state.db).await?;
+        Ok(Self { started, caller })
     }
 }
 

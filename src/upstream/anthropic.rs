@@ -14,6 +14,7 @@ use secrecy::SecretString;
 
 use super::{Reply, Timeouts, bearer, call, endpoint_url};
 use crate::{
+    auth::Caller,
     error::AppError,
     usage::{Exchange, Provider, Reader, RequestFacts, writer::Sink},
 };
@@ -70,12 +71,14 @@ impl Anthropic {
     /// Sends `body` byte for byte with the server's key. Of the client's
     /// headers only `content-type`, `anthropic-version` and every
     /// `anthropic-beta` go along, as sent: no default version is added, so a
-    /// request without one gets Anthropic's own 400. The client's credentials
-    /// and workspace never travel. `started` is when the request arrived,
-    /// before its body was read.
+    /// request without one gets Anthropic's own 400. The client's credentials,
+    /// its Gatekeeper key included, and its workspace never travel. `started`
+    /// is when the request arrived, before its body was read; `caller` is
+    /// whose key it carried.
     pub(crate) async fn messages(
         &self,
         started: Instant,
+        caller: Caller,
         headers: &HeaderMap,
         body: Bytes,
         facts: RequestFacts,
@@ -103,7 +106,13 @@ impl Anthropic {
             request = request.header(ANTHROPIC_WORKSPACE_ID, workspace_id.clone());
         }
         // Armed just before the request goes (review change 2).
-        let exchange = Exchange::start(Provider::Anthropic, started, facts, self.usage.clone());
+        let exchange = Exchange::start(
+            Provider::Anthropic,
+            started,
+            caller,
+            facts,
+            self.usage.clone(),
+        );
         call(request, exchange, self.timeouts, Reader::anthropic()).await
     }
 }

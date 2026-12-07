@@ -10,6 +10,7 @@ use secrecy::SecretString;
 
 use super::{Reply, Timeouts, bearer, call, endpoint_url};
 use crate::{
+    auth::Caller,
     error::AppError,
     usage::{Exchange, Provider, Reader, openai::Prepared, writer::Sink},
 };
@@ -45,13 +46,15 @@ impl OpenAi {
     }
 
     /// Sends `body` as given, with the server's key. Of the client's headers
-    /// only `content-type` goes along; its `Authorization` never does.
-    /// `started` is when the request arrived, before its body was read.
+    /// only `content-type` goes along: its Gatekeeper key, in `Authorization`
+    /// or `x-api-key`, never does. `started` is when the request arrived,
+    /// before its body was read; `caller` is whose key it carried.
     /// `drop_usage_chunk`: the route asked for usage the client did not, so
     /// the stream's usage chunk is not passed on.
     pub(crate) async fn chat_completions(
         &self,
         started: Instant,
+        caller: Caller,
         content_type: Option<HeaderValue>,
         prepared: Prepared,
     ) -> Result<Reply, AppError> {
@@ -71,6 +74,7 @@ impl OpenAi {
         let exchange = Exchange::start(
             Provider::OpenAi,
             started,
+            caller,
             prepared.facts,
             self.usage.clone(),
         );

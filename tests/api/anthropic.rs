@@ -5,6 +5,7 @@ use std::{collections::BTreeSet, sync::mpsc, time::Duration};
 
 use gatekeeper::config::Config;
 use reqwest::StatusCode;
+use secrecy::ExposeSecret;
 use serde_json::json;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -140,29 +141,43 @@ async fn messages_return_the_upstream_json_unchanged() {
 
 #[tokio::test]
 async fn server_key_goes_as_bearer_and_client_credentials_never_travel() {
-    let upstream = upstream_answering(1).await;
+    let upstream = upstream_answering(2).await;
     let app = TestApp::spawn_with(config_with_anthropic_upstream(&upstream)).await;
 
+    // The client's Gatekeeper key in `Authorization`, as the client sends
+    // it, then in `x-api-key`. Sending it in both at once would get 401.
     app.client
         .post(app.url(MESSAGES))
         .header("content-type", "application/json")
         .header("anthropic-version", VERSION)
-        .header("authorization", "Bearer sk-ant-client-must-not-travel")
-        .header("x-api-key", "sk-ant-client-must-not-travel")
+        .body(REQUEST)
+        .send()
+        .await
+        .expect("call messages");
+    app.keyless
+        .post(app.url(MESSAGES))
+        .header("content-type", "application/json")
+        .header("anthropic-version", VERSION)
+        .header("x-api-key", app.key().value.expose_secret())
         .body(REQUEST)
         .send()
         .await
         .expect("call messages");
 
-    let headers = &received_headers(&upstream).await[0];
-    assert_eq!(
-        values(headers, "authorization"),
-        [format!("Bearer {TEST_PROVIDER_KEY}")]
-    );
-    assert!(
-        headers.get("x-api-key").is_none(),
-        "the client's x-api-key never travels"
-    );
+    let received = received_headers(&upstream).await;
+    assert_eq!(received.len(), 2);
+    for headers in &received {
+        // `assert!`, not `assert_eq!`: a failure must not print the values,
+        // which could hold the Gatekeeper key.
+        assert!(
+            values(headers, "authorization") == [format!("Bearer {TEST_PROVIDER_KEY}")],
+            "the upstream gets the server's key, and only it"
+        );
+        assert!(
+            headers.get("x-api-key").is_none(),
+            "the client's x-api-key never travels"
+        );
+    }
 }
 
 #[tokio::test]

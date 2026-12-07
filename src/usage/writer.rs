@@ -13,11 +13,13 @@ use std::time::Duration;
 
 use sqlx::{PgPool, migrate::MigrateError};
 use tokio::sync::mpsc::{self, error::TrySendError};
+use uuid::Uuid;
 
 use super::{
     Outcome, Provider, RequestFacts, Surcharge, Usage,
     prices::{AnthropicTokens, Cost, NoCost, OpenAiTokens, Prices},
 };
+use crate::auth::Caller;
 
 /// How many finished exchanges can wait for the writer.
 const QUEUE: usize = 1024;
@@ -29,6 +31,8 @@ const MIGRATE_RETRY: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub(crate) struct Finished {
     pub(super) provider: Provider,
+    /// Whose key the request carried.
+    pub(super) caller: Caller,
     pub(super) streamed: bool,
     /// The HTTP status the client got, if it got one.
     pub(super) status: Option<u16>,
@@ -116,7 +120,7 @@ async fn migrate(db: &PgPool) {
 
 /// A sqlx error's kind, and Postgres's SQLSTATE code for a database error.
 /// Never the message: Postgres can quote the row it refused.
-fn error_kind(err: &sqlx::Error) -> (&'static str, Option<String>) {
+pub(crate) fn error_kind(err: &sqlx::Error) -> (&'static str, Option<String>) {
     match err {
         sqlx::Error::Database(err) => ("database", err.code().map(|code| code.into_owned())),
         sqlx::Error::Io(_) => ("io", None),
@@ -154,6 +158,8 @@ struct Row {
     price_date: Option<String>,
     latency_ms: i32,
     ttft_ms: Option<i32>,
+    team_id: Uuid,
+    key_id: Uuid,
 }
 
 impl Row {
@@ -169,6 +175,7 @@ impl Row {
         };
         let Finished {
             provider,
+            caller,
             streamed,
             status,
             outcome,
@@ -192,6 +199,8 @@ impl Row {
             price_date,
             latency_ms: column_millis(latency),
             ttft_ms: ttft.map(column_millis),
+            team_id: caller.team_id,
+            key_id: caller.key_id,
         }
     }
 
@@ -202,10 +211,11 @@ impl Row {
                 provider, model, response_id, streamed, status, outcome,
                 input_tokens, output_tokens,
                 cache_read_input_tokens, cache_write_input_tokens,
-                cost_micro_usd, price_date, latency_ms, ttft_ms
+                cost_micro_usd, price_date, latency_ms, ttft_ms, team_id, key_id
             )
             VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::date, $13, $14
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::date, $13, $14,
+                $15, $16
             )
             "#,
             self.provider,
@@ -222,6 +232,8 @@ impl Row {
             self.price_date,
             self.latency_ms,
             self.ttft_ms,
+            self.team_id,
+            self.key_id,
         )
         .execute(db)
         .await?;
@@ -382,6 +394,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::auth::TEST_CALLER;
 
     fn fixture_prices() -> Prices {
         Prices::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/prices.toml"))
@@ -393,6 +406,7 @@ mod tests {
     fn openai() -> Finished {
         Finished {
             provider: Provider::OpenAi,
+            caller: TEST_CALLER,
             streamed: true,
             status: Some(200),
             outcome: Outcome::Completed,
@@ -607,6 +621,8 @@ mod tests {
                 price_date: Some("2026-01-01".into()),
                 latency_ms: 1_234,
                 ttft_ms: Some(56),
+                team_id: TEST_CALLER.team_id,
+                key_id: TEST_CALLER.key_id,
             }
         );
     }
