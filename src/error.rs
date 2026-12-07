@@ -86,11 +86,13 @@ impl IntoResponse for AppError {
 
 /// Lets `?` turn a failed upstream call into 504 (the connect timeout; the
 /// first-byte and idle waits are timed in `upstream`) or 502 (refused, reset,
-/// unreadable reply). The cause goes to the
-/// log only: a reqwest error carries its kind, the URL and the underlying
-/// error, never headers, so never the key.
+/// unreadable reply). The cause goes to the log only, and without its URL:
+/// the log rule allows no path (O17), and the startup line already names the
+/// upstream's host. What is left is the error's kind and its cause, never
+/// headers, so never the key.
 impl From<reqwest::Error> for AppError {
     fn from(err: reqwest::Error) -> Self {
+        let err = err.without_url();
         if err.is_timeout() {
             tracing::warn!(error = ?err, "upstream timed out");
             Self::UpstreamTimeout

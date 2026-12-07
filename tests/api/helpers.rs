@@ -1,7 +1,8 @@
 use std::{
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     net::SocketAddr,
     sync::{
+        Arc, Mutex, Once,
         atomic::{AtomicU32, Ordering},
         mpsc,
     },
@@ -10,13 +11,15 @@ use std::{
 };
 
 use bytes::Bytes;
-use gatekeeper::config::Config;
+use gatekeeper::{config::Config, telemetry::log_filter};
 use secrecy::ExposeSecret;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+use tracing::subscriber::DefaultGuard;
+use tracing_subscriber::fmt::MakeWriter;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
 /// Appended to assertions that need the local stack, so a red test says how
@@ -412,6 +415,64 @@ pub async fn send_and_leave(app: &TestApp, request: &[u8], wait: Duration) {
         .expect("connect to the gateway");
     socket.write_all(request).await.expect("send the request");
     tokio::time::sleep(wait).await;
+}
+
+/// Log lines kept in memory for a test to search.
+#[derive(Clone, Default)]
+pub struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    /// Everything captured so far.
+    pub fn text(&self) -> String {
+        let bytes = self.0.lock().expect("no writer panicked").clone();
+        String::from_utf8(bytes).expect("log lines are UTF-8")
+    }
+}
+
+impl io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .expect("no writer panicked")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for Captured {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Captures this thread's log lines under the real filter at its widest, as
+/// an operator could set it: `RUST_LOG=trace`. `#[tokio::test]` runs the
+/// gateway's tasks on the test's own thread, so their lines land here. Hold
+/// the guard until the requests are done.
+///
+/// Lines from crates that log through the `log` crate, as reqwest does,
+/// arrive too: `LogTracer` forwards each `log` record to this thread's
+/// subscriber. In production, `tracing_subscriber`'s `init()` installs it
+/// (review change 1).
+pub fn capture_logs() -> (Captured, DefaultGuard) {
+    static LOG_TRACER: Once = Once::new();
+    LOG_TRACER.call_once(|| {
+        tracing_log::LogTracer::init().expect("no other logger is set in the test process");
+    });
+    let captured = Captured::default();
+    let filter = log_filter(Some("trace")).expect("a valid filter");
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .finish();
+    (captured, tracing::subscriber::set_default(subscriber))
 }
 
 /// A JSON POST to `path` with `body`, written out by hand for

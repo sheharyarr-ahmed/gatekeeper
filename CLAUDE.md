@@ -1,6 +1,6 @@
 # CLAUDE.md: Gatekeeper
 
-> Architecture of record and the session rules. Cap: 150 lines. Amend only on an architecture or convention change, or a change to how sessions run. Last amended: 2026-12-02.
+> Architecture of record and the session rules. Cap: 150 lines. Amend only on an architecture or convention change, or a change to how sessions run. Last amended: 2026-12-07.
 
 ## What this is
 
@@ -51,6 +51,7 @@ A Rust gateway in front of the OpenAI and Anthropic APIs: streaming passthrough,
 4. Streams are forwarded event by event as each event completes, never held longer than one event.
 5. Money is integer micro-dollars. Prices live in config with a date, never in code.
 6. Tests never call real providers: upstreams are wiremock, a scripted local TCP server, or the demo mock. Every run of the binary that is not Sheharyar's smoke points every upstream at a local address, and a real key is never in `.env` (O14).
+7. A log line may carry: method, the matched route, status, outcome, provider, token counts, timings, error kinds and SQLSTATE codes, a parse error's position, reasons from a fixed list, team and key ids, a dependency's name, the gateway's listen address, and an upstream's scheme, host and port. Never a body or any part of one (the model included), an event's data, a header value, a request's raw path or query, a key of either kind, a key's hash or display prefix, user info, or a full URL. A dependency's error goes in a log line only when it cannot carry any of these; otherwise only its kind (O17).
 
 ## Commands
 

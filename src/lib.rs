@@ -21,7 +21,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 
 use crate::{
     config::Config,
-    upstream::{Timeouts, anthropic::Anthropic, openai::OpenAi},
+    upstream::{Target, Timeouts, anthropic::Anthropic, openai::OpenAi},
     usage::{prices::Prices, writer},
 };
 
@@ -80,6 +80,30 @@ impl AppState {
             timeouts,
             usage,
         )?;
+        // One line per upstream, so a run aimed at the wrong place shows at
+        // once (O17): its scheme, host and port, never its path, user info
+        // or a key.
+        for (provider, base_url, setting) in [
+            (
+                "openai",
+                &config.openai_base_url,
+                "GATEKEEPER_OPENAI_BASE_URL",
+            ),
+            (
+                "anthropic",
+                &config.anthropic_base_url,
+                "GATEKEEPER_ANTHROPIC_BASE_URL",
+            ),
+        ] {
+            let Target { scheme, host, port } = Target::of(base_url, setting)?;
+            tracing::info!(
+                provider,
+                scheme = scheme.as_str(),
+                host = host.as_str(),
+                port,
+                "upstream configured"
+            );
+        }
         Ok(Self {
             db,
             redis,

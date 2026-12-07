@@ -10,12 +10,12 @@ use std::sync::Arc;
 use axum::{
     Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, rejection::BytesRejection},
+    extract::{DefaultBodyLimit, MatchedPath, Request, rejection::BytesRejection},
     http::StatusCode,
     routing::{get, post},
 };
-use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
-use tracing::Level;
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
+use tracing::{Level, Span};
 
 use crate::{AppState, error::AppError};
 
@@ -39,14 +39,11 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
         .layer(
-            // One log line per request: method, path, status, latency.
-            // Headers stay out of the log: they carry API keys (Rule 1).
+            // One log line per request: method, the matched route, status,
+            // latency. Headers stay out of the log: they carry API keys
+            // (Rule 1).
             TraceLayer::new_for_http()
-                .make_span_with(
-                    DefaultMakeSpan::new()
-                        .level(Level::INFO)
-                        .include_headers(false),
-                )
+                .make_span_with(request_span)
                 .on_response(
                     DefaultOnResponse::new()
                         .level(Level::INFO)
@@ -54,6 +51,19 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
                 ),
         )
         .with_state(state)
+}
+
+/// The request's span: its method and the route it matched, or `unmatched`.
+/// Never its URI: a client can put a key in the query, or in the path of a
+/// wrong base URL (O17). Each route is a fixed path, so nothing here comes
+/// from the client's URI. `Router::layer` runs this after routing, so the
+/// matched route is already known.
+fn request_span(request: &Request) -> Span {
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str);
+    tracing::info_span!("request", method = %request.method(), route = %route)
 }
 
 /// The request body, or the error for one that could not be read: 413 naming

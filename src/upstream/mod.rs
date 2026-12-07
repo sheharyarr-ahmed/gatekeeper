@@ -38,10 +38,10 @@ pub(crate) fn http_client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-/// `{base}{path}`, joined as text: `Url::join` would drop a base path such
-/// as `https://proxy.internal/openai`. `setting` names the variable the base
-/// came from, for the error.
-fn endpoint_url(base_url: &str, setting: &str, path: &str) -> anyhow::Result<String> {
+/// The base URL, checked: http or https, a host, and no user info, query or
+/// fragment. `setting` names the variable it came from, for the error, which
+/// never repeats the URL.
+fn checked_base(base_url: &str, setting: &str) -> anyhow::Result<reqwest::Url> {
     let url = reqwest::Url::parse(base_url)
         .ok()
         .filter(|url| {
@@ -53,7 +53,46 @@ fn endpoint_url(base_url: &str, setting: &str, path: &str) -> anyhow::Result<Str
         .ok_or_else(|| {
             anyhow!("{setting} must be an http or https URL without a query or fragment")
         })?;
+    // The provider key has its own setting. A password in the URL would be
+    // within reach of every line that ever printed the URL (O17).
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "{setting} must not carry a user name or password"
+    );
+    Ok(url)
+}
+
+/// `{base}{path}`, joined as text: `Url::join` would drop a base path such
+/// as `https://proxy.internal/openai`. `setting` names the variable the base
+/// came from, for the error.
+fn endpoint_url(base_url: &str, setting: &str, path: &str) -> anyhow::Result<String> {
+    let url = checked_base(base_url, setting)?;
     Ok(format!("{}{path}", url.as_str().trim_end_matches('/')))
+}
+
+/// Where an upstream's requests go, as the startup line logs it (O17): never
+/// the path, user info or a key.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Target {
+    pub(crate) scheme: String,
+    /// An IPv6 address keeps its brackets: `[::1]`.
+    pub(crate) host: String,
+    /// The URL's own port, or its scheme's default.
+    pub(crate) port: u16,
+}
+
+impl Target {
+    /// The target of the base URL in `setting`, checked as every base URL is.
+    pub(crate) fn of(base_url: &str, setting: &str) -> anyhow::Result<Self> {
+        let url = checked_base(base_url, setting)?;
+        Ok(Self {
+            scheme: url.scheme().to_owned(),
+            // Never empty: the check above requires a host.
+            host: url.host_str().unwrap_or_default().to_owned(),
+            // Never 0: http and https both have a known default.
+            port: url.port_or_known_default().unwrap_or_default(),
+        })
+    }
 }
 
 /// `Bearer <key>` as a sensitive header value, so its `Debug` prints
@@ -309,5 +348,58 @@ mod tests {
         let err = bearer(&"sk-test\nhidden".into(), "GATEKEEPER_OPENAI_API_KEY")
             .expect_err("a newline is not allowed");
         assert!(!format!("{err:?}").contains("sk-test"), "{err:?}");
+    }
+
+    #[test]
+    fn a_base_url_with_user_info_is_refused() {
+        for base in [
+            "http://someone@127.0.0.1:9000",
+            "http://someone:pass-not-a-secret@127.0.0.1:9000/openai",
+            "http://:pass-not-a-secret@127.0.0.1:9000",
+        ] {
+            let endpoint = endpoint_url(base, "GATEKEEPER_OPENAI_BASE_URL", "/v1/chat/completions")
+                .expect_err("user info is refused");
+            let target =
+                Target::of(base, "GATEKEEPER_OPENAI_BASE_URL").expect_err("user info is refused");
+            // Equal to the fixed text: it names the setting, and it holds
+            // neither the user nor the password.
+            for err in [endpoint, target] {
+                assert_eq!(
+                    format!("{err:#}"),
+                    "GATEKEEPER_OPENAI_BASE_URL must not carry a user name or password",
+                    "{base}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_upstream_target_is_scheme_host_and_port() {
+        for (base, scheme, host, port) in [
+            ("http://127.0.0.1:9000", "http", "127.0.0.1", 9000),
+            ("http://127.0.0.1:9000/", "http", "127.0.0.1", 9000),
+            ("https://api.openai.com", "https", "api.openai.com", 443),
+            (
+                "https://api.anthropic.com:443/",
+                "https",
+                "api.anthropic.com",
+                443,
+            ),
+            (
+                "http://proxy.internal/openai/v1-proxy/",
+                "http",
+                "proxy.internal",
+                80,
+            ),
+            ("http://[::1]:9000/anthropic", "http", "[::1]", 9000),
+        ] {
+            let expected = Target {
+                scheme: scheme.into(),
+                host: host.into(),
+                port,
+            };
+            let target = Target::of(base, "GATEKEEPER_OPENAI_BASE_URL").expect("a valid base");
+            assert_eq!(target, expected, "{base}");
+        }
     }
 }
