@@ -1,6 +1,6 @@
 //! What every provider route checks before it reads the body, in order: the
-//! O13 guards, then the Gatekeeper key. A refused request never reaches an
-//! upstream and never writes a usage row.
+//! O13 guards, then the Gatekeeper key, then that key's rate limit. A refused
+//! request never reaches an upstream and never writes a usage row.
 //!
 //! The key is what stops a web page from spending: a page cannot add
 //! `Authorization` or `x-api-key` without a CORS preflight, which the gateway
@@ -31,7 +31,8 @@ use crate::{
     error::AppError,
 };
 
-/// Proof that a request passed the guards and carried a valid key. Each
+/// Proof that a request passed the guards, carried a valid key, and was
+/// within that key's rate limit. Each
 /// provider handler takes it as its first argument, so it runs before the
 /// body is read. The 405 fallback never runs it.
 pub(crate) struct Guarded {
@@ -74,6 +75,8 @@ impl FromRequestParts<Arc<AppState>> for Guarded {
             return Err(AppError::UnsupportedMediaType);
         }
         let caller = auth::check(&parts.headers, &state.db).await?;
+        // After the key, so a request without a valid key takes no token.
+        state.limiter.check(&caller).await?;
         Ok(Self { started, caller })
     }
 }

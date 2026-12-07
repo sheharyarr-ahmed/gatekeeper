@@ -12,6 +12,8 @@ use figment::{Figment, providers::Env};
 use secrecy::SecretString;
 use serde::{Deserialize, Deserializer, de};
 
+use crate::ratelimit;
+
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -72,6 +74,17 @@ pub struct Config {
     /// working directory (the repo root under `cargo run` and `cargo test`).
     /// Missing or invalid, it stops startup.
     pub prices_file: PathBuf,
+    /// `GATEKEEPER_RATE_LIMIT_PER_MINUTE`: requests a minute for a key
+    /// without a limit of its own, 1 to 60,000,000.
+    #[serde(deserialize_with = "per_minute")]
+    pub rate_limit_per_minute: u32,
+    /// `GATEKEEPER_RATE_LIMIT_BURST`: how many requests such a key can send
+    /// at once, 1 to 1,000,000.
+    #[serde(deserialize_with = "burst")]
+    pub rate_limit_burst: u32,
+    /// `GATEKEEPER_REDIS_PREFIX`: put in front of every Redis key the gateway
+    /// writes. Lanes set their own.
+    pub redis_prefix: String,
 }
 
 impl Default for Config {
@@ -94,6 +107,10 @@ impl Default for Config {
             openai_max_body_mib: 512,
             anthropic_max_body_mib: 128,
             prices_file: PathBuf::from("config/prices.toml"),
+            // A key on the default can send 10 at once, then one a second.
+            rate_limit_per_minute: 60,
+            rate_limit_burst: 10,
+            redis_prefix: "gatekeeper:".into(),
         }
     }
 }
@@ -158,6 +175,21 @@ fn at_least_one<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Er
     match u32::deserialize(deserializer)? {
         0 => Err(de::Error::custom("must be at least 1")),
         value => Ok(value),
+    }
+}
+
+fn per_minute<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    from_one_to(deserializer, ratelimit::MAX_PER_MINUTE)
+}
+
+fn burst<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    from_one_to(deserializer, ratelimit::MAX_BURST)
+}
+
+fn from_one_to<'de, D: Deserializer<'de>>(deserializer: D, max: u32) -> Result<u32, D::Error> {
+    match u32::deserialize(deserializer)? {
+        value if (1..=max).contains(&value) => Ok(value),
+        _ => Err(de::Error::custom(format_args!("must be 1 to {max}"))),
     }
 }
 
@@ -366,6 +398,55 @@ mod tests {
             assert_eq!(config.anthropic_max_body_mib, 2);
             jail.set_env("GATEKEEPER_ANTHROPIC_MAX_BODY_MIB", "0");
             assert!(Config::load().is_err());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn rate_limit_settings_default_to_60_a_minute_with_a_burst_of_10() {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            let config = Config::load().expect("defaults load");
+            assert_eq!(config.rate_limit_per_minute, 60);
+            assert_eq!(config.rate_limit_burst, 10);
+            assert_eq!(config.redis_prefix, "gatekeeper:");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn rate_limit_settings_come_from_their_variables() {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.set_env("GATEKEEPER_RATE_LIMIT_PER_MINUTE", "600");
+            jail.set_env("GATEKEEPER_RATE_LIMIT_BURST", "20");
+            jail.set_env("GATEKEEPER_REDIS_PREFIX", "lane-a:");
+            let config = Config::load().expect("config loads");
+            assert_eq!(config.rate_limit_per_minute, 600);
+            assert_eq!(config.rate_limit_burst, 20);
+            assert_eq!(config.redis_prefix, "lane-a:");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn rate_limits_reject_zero_and_out_of_range_values() {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            for (name, highest, above) in [
+                ("GATEKEEPER_RATE_LIMIT_PER_MINUTE", "60000000", "60000001"),
+                ("GATEKEEPER_RATE_LIMIT_BURST", "1000000", "1000001"),
+            ] {
+                jail.set_env(name, "1");
+                assert!(Config::load().is_ok(), "{name} at 1");
+                jail.set_env(name, highest);
+                assert!(Config::load().is_ok(), "{name} at its highest");
+                for refused in ["0", above, "-1"] {
+                    jail.set_env(name, refused);
+                    assert!(Config::load().is_err(), "{name} at {refused}");
+                }
+                jail.set_env(name, "1");
+            }
             Ok(())
         });
     }

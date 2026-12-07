@@ -10,6 +10,7 @@ pub mod cli;
 pub mod config;
 mod error;
 pub mod keys;
+mod ratelimit;
 mod routes;
 mod stream;
 pub mod telemetry;
@@ -25,6 +26,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 
 use crate::{
     config::Config,
+    ratelimit::{Limit, Limiter},
     upstream::{Target, Timeouts, anthropic::Anthropic, openai::OpenAi},
     usage::{prices::Prices, writer},
 };
@@ -38,6 +40,9 @@ const READY_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) struct AppState {
     pub(crate) db: PgPool,
     pub(crate) redis: redis::Client,
+    /// The rate limit, with its own Redis connection that reconnects on
+    /// its own.
+    pub(crate) limiter: Limiter,
     pub(crate) openai: OpenAi,
     /// The port the gateway serves on: the Host guard accepts only this one
     /// (O13).
@@ -59,6 +64,14 @@ impl AppState {
             .context("DATABASE_URL is not a valid Postgres URL")?;
         let redis = redis::Client::open(config.redis_url.expose_secret())
             .context("REDIS_URL is not a valid Redis URL")?;
+        let limiter = Limiter::new(
+            redis.clone(),
+            config.redis_prefix.clone(),
+            Limit {
+                per_minute: config.rate_limit_per_minute,
+                burst: config.rate_limit_burst,
+            },
+        )?;
         let prices = Prices::load(&config.prices_file)?;
         // The usage writer owns the price table and prices each row off the
         // response path; both upstream clients feed it.
@@ -111,6 +124,7 @@ impl AppState {
         Ok(Self {
             db,
             redis,
+            limiter,
             openai,
             listen_port: config.listen_addr.port(),
             openai_max_body_mib: config.openai_max_body_mib,

@@ -625,11 +625,25 @@ async fn refused_requests_write_no_row() {
     keys::revoke(&own, revoked.id)
         .await
         .expect("revoke the second key");
+    // A key whose one request a minute goes on a refusal that comes after
+    // the limit step, so its next request is over the limit.
+    let limited = keys::create_key(
+        &own,
+        &team,
+        Limits {
+            per_minute: Some(1),
+            burst: Some(1),
+        },
+    )
+    .await
+    .expect("make a third key");
 
     // Gatekeeper's own refusals, none of which reaches a provider: a foreign
     // Host, a body that is not JSON, no Gatekeeper key, an unknown key, a
     // revoked key, a body over the limit, an Anthropic route with no
-    // provider key configured, and a body that cannot be read.
+    // provider key configured (twice: the second time with the limited key,
+    // which spends its token there), a request over its key's rate limit,
+    // and a body that cannot be read.
     let request = chat_request("test-gpt", false);
     let foreign = format!("evil.example:{}", app.addr.port());
     let keyless = |key: Option<&str>| {
@@ -682,6 +696,19 @@ async fn refused_requests_write_no_row() {
                 .header("anthropic-version", VERSION)
                 .body(messages_request(false)),
             StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            app.keyless
+                .post(app.url(MESSAGES))
+                .header("content-type", "application/json")
+                .header("anthropic-version", VERSION)
+                .bearer_auth(limited.key.expose_secret())
+                .body(messages_request(false)),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            keyless(Some(limited.key.expose_secret())),
+            StatusCode::TOO_MANY_REQUESTS,
         ),
     ];
     for (refused, status) in refusals {

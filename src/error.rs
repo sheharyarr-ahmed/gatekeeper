@@ -7,7 +7,10 @@
 
 use axum::{
     Json,
-    http::{HeaderValue, StatusCode, header::WWW_AUTHENTICATE},
+    http::{
+        HeaderValue, StatusCode,
+        header::{RETRY_AFTER, WWW_AUTHENTICATE},
+    },
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -48,6 +51,11 @@ pub enum AppError {
     InvalidApiKey,
     #[error("the gateway cannot check API keys right now")]
     KeyCheckUnavailable,
+    /// The whole seconds `Retry-After` gives.
+    #[error("this API key is over its rate limit; retry after {retry_after_secs} s")]
+    RateLimited { retry_after_secs: u64 },
+    #[error("the gateway cannot check rate limits right now")]
+    RateLimitUnavailable,
 }
 
 impl AppError {
@@ -63,7 +71,10 @@ impl AppError {
             Self::ProviderNotConfigured | Self::NotReady(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::MissingApiKey | Self::InvalidApiKey => StatusCode::UNAUTHORIZED,
-            Self::KeyCheckUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::KeyCheckUnavailable | Self::RateLimitUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 
@@ -84,6 +95,8 @@ impl AppError {
             Self::MissingApiKey => "missing_api_key",
             Self::InvalidApiKey => "invalid_api_key",
             Self::KeyCheckUnavailable => "key_check_unavailable",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::RateLimitUnavailable => "rate_limit_unavailable",
         }
     }
 
@@ -108,6 +121,12 @@ impl IntoResponse for AppError {
             response
                 .headers_mut()
                 .insert(WWW_AUTHENTICATE, HeaderValue::from_static(challenge));
+        }
+        // A 429 says when to come back, in whole seconds.
+        if let Self::RateLimited { retry_after_secs } = self {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
         }
         response
     }
@@ -205,6 +224,18 @@ mod tests {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "key_check_unavailable",
             ),
+            (
+                AppError::RateLimited {
+                    retry_after_secs: 10,
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+            ),
+            (
+                AppError::RateLimitUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "rate_limit_unavailable",
+            ),
         ];
         for (error, status, kind) in cases {
             let message = error.to_string();
@@ -224,6 +255,15 @@ mod tests {
                     .get("www-authenticate")
                     .map(|value| value.to_str().expect("an ASCII header")),
                 challenge,
+                "{kind}"
+            );
+            // Only the 429 says when to retry.
+            assert_eq!(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .map(|value| value.to_str().expect("an ASCII header")),
+                (kind == "rate_limited").then_some("10"),
                 "{kind}"
             );
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
