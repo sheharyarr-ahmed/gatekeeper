@@ -8,6 +8,7 @@ use gatekeeper::{
     config::Config,
     keys::{self, Limits},
 };
+use redis::aio::MultiplexedConnection;
 use reqwest::{Response, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::{net::TcpListener, sync::Barrier, task::JoinSet};
@@ -164,7 +165,7 @@ async fn a_key_without_its_own_limit_uses_the_default() {
 
 #[tokio::test]
 async fn a_bucket_expires_when_it_is_full_again() {
-    let upstream = upstream_answering(1).await;
+    let upstream = upstream_answering(3).await;
     let app = TestApp::spawn_with(config_with_upstream(&upstream)).await;
     // 6 a minute: one interval is 10 s.
     let (key, key_id) = key_with(Limits {
@@ -172,25 +173,43 @@ async fn a_bucket_expires_when_it_is_full_again() {
         burst: Some(3),
     })
     .await;
-    assert_eq!(chat(&app, &key).await.status(), StatusCode::OK);
-
     let config = Config::default();
     let client = redis::Client::open(config.redis_url.expose_secret()).expect("a valid Redis URL");
     let mut redis = client
         .get_multiplexed_async_connection()
         .await
         .unwrap_or_else(|err| panic!("connect to Redis: {err}. {START_THE_STACK}"));
-    let pttl: i64 = redis::cmd("PTTL")
-        .arg(format!("{}ratelimit:{key_id}", config.redis_prefix))
-        .query_async(&mut redis)
-        .await
-        .expect("read the bucket's expiry");
+    let bucket = format!("{}ratelimit:{key_id}", config.redis_prefix);
 
-    // One request leaves the bucket one interval short of full.
+    // One request leaves the bucket one interval short of full: an expiry
+    // any later would keep a bucket that means nothing.
+    assert_eq!(chat(&app, &key).await.status(), StatusCode::OK);
+    let pttl = expiry_ms(&mut redis, &bucket).await;
     assert!(
         (1..=10_000).contains(&pttl),
-        "the bucket expires in {pttl} ms"
+        "after one request the bucket expires in {pttl} ms"
     );
+
+    // Two more empty it, and it is full again three intervals after the
+    // first: never sooner than two intervals from now. An expiry any sooner
+    // would hand the key a fresh burst before its time.
+    for _ in 0..2 {
+        assert_eq!(chat(&app, &key).await.status(), StatusCode::OK);
+    }
+    let pttl = expiry_ms(&mut redis, &bucket).await;
+    assert!(
+        (20_000..=30_000).contains(&pttl),
+        "after three requests the bucket expires in {pttl} ms"
+    );
+}
+
+/// How long Redis keeps `bucket`, in milliseconds.
+async fn expiry_ms(redis: &mut MultiplexedConnection, bucket: &str) -> i64 {
+    redis::cmd("PTTL")
+        .arg(bucket)
+        .query_async(redis)
+        .await
+        .expect("read the bucket's expiry")
 }
 
 #[tokio::test]
