@@ -58,10 +58,11 @@ A Rust gateway in front of the OpenAI and Anthropic APIs: streaming passthrough,
 - `make check`: fmt, clippy (warnings are errors), tests, then the migrations and sqlx's `prepare --check` (needs sqlx-cli 0.9.1). The only thing that says PASS. The tests need Postgres and Redis up (next line); CI starts the same compose file first.
 - `docker compose -f deploy/docker-compose.yml up -d`: Postgres and Redis.
 - `cargo run`: gateway on port 8088. Lanes use 8090, the twin 8000, the mock upstream 9000.
+- `cargo run -q -- teams create <name>`, then `GK_KEY=$(cargo run -q -- keys create --team <name>)`: a key's one showing goes into an unexported shell variable, never onto a screen, into a file or into chat; check it with `${#GK_KEY}` (46). `keys list [--team <name>]` and `keys revoke <key-id>` never show a key. The CLI reads `DATABASE_URL` only.
 
 ## Sessions and worktrees
 
-The conductor works in this folder on `main`. A lane works in `../gatekeeper-<tag>` on branch `worktree-<tag>`, with its own database `gatekeeper_<tag>` and Redis prefix. A lane never edits the four documents, `Cargo.toml`, `Cargo.lock` or the `Makefile`, never pushes and never merges. Lanes merge one at a time from this folder: review, `git merge --no-ff --no-edit`, `make check`, documents, push on Sheharyar's word.
+The conductor works in this folder on `main`. A lane works in `../gatekeeper-<tag>` on branch `worktree-<tag>`, with its own database `gatekeeper_<tag>` and Redis prefix (`GATEKEEPER_REDIS_PREFIX=<tag>:`). A lane never edits the four documents, `Cargo.toml`, `Cargo.lock` or the `Makefile`, never pushes and never merges. Lanes merge one at a time from this folder: review, `git merge --no-ff --no-edit`, `make check`, documents, push on Sheharyar's word.
 
 ## Conventions
 

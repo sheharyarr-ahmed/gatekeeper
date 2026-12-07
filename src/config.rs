@@ -17,8 +17,9 @@ use crate::ratelimit;
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// `GATEKEEPER_LISTEN_ADDR`. Loopback by default: until API keys exist
-    /// (S2), anyone who can reach the gateway spends the server's provider key.
+    /// `GATEKEEPER_LISTEN_ADDR`. Loopback by default: the provider routes
+    /// accept only a loopback `Host`, and the allowed-hosts setting a
+    /// deployed gateway needs is not built yet.
     pub listen_addr: SocketAddr,
     /// `DATABASE_URL`, the name sqlx's tooling reads. Secret: URLs can carry
     /// passwords, and `SecretString` never prints its value.
