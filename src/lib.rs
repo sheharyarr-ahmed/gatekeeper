@@ -6,6 +6,7 @@
 
 pub mod config;
 mod error;
+pub mod keys;
 mod routes;
 mod stream;
 pub mod telemetry;

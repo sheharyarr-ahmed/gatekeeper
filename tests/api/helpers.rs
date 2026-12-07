@@ -310,6 +310,18 @@ pub fn test_db() -> PgPool {
     pool_for(Config::default().database_url.expose_secret())
 }
 
+/// [`test_db`] with every migration run, for tests that use the tables
+/// before any test gateway has migrated them. sqlx holds an advisory lock
+/// while it migrates, so tests and gateways migrating at once are safe.
+pub async fn migrated_test_db() -> PgPool {
+    let db = test_db();
+    sqlx::migrate!()
+        .run(&db)
+        .await
+        .unwrap_or_else(|err| panic!("could not migrate: {err}. {START_THE_STACK}"));
+    db
+}
+
 pub fn pool_for(url: &str) -> PgPool {
     PgPoolOptions::new()
         .acquire_timeout(Duration::from_secs(3))

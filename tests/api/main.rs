@@ -6,6 +6,7 @@ mod errors;
 mod guard;
 mod health;
 mod helpers;
+mod keys;
 mod logs;
 mod openai;
 mod usage;

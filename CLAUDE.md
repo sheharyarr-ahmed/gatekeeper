@@ -67,6 +67,7 @@ The conductor works in this folder on `main`. A lane works in `../gatekeeper-<ta
 
 - One crate. Modules: config, routes, auth, ratelimit, upstream, stream, cache, usage, metrics, telemetry, error.
 - `thiserror` for errors inside the app, `anyhow` only at startup.
+- No test's assertion message ever formats a key, not even a made-up one. Messages give lengths, or yes and no.
 - Commits: one author, Sheharyar. No AI attribution in any commit message or PR body: no Co-Authored-By trailer, no "generated with/by" line, never naming an AI tool or model as author or helper. Provider and model names that describe the code (OpenAI, Anthropic, a model id in a fixture) are fine. Before every push, run `git log --format=%B <range> | grep -inE 'co-authored-by|generated (with|by)|claude code'`, fix any hit, and read each message. (Decision O2, scope clarified 2026-12-01.)
 - Vault access and attribution-off live in `.claude/settings.local.json`: personal, git-ignored, never committed. There is no committed `.claude/settings.json`. (O9)
 - License: MIT, public repo under `sheharyarr-ahmed` (O1, O3).
