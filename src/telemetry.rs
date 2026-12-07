@@ -3,9 +3,14 @@
 use anyhow::Context;
 use tracing_subscriber::EnvFilter;
 
-/// What is logged when `RUST_LOG` is unset: Gatekeeper's own lines and the
-/// request log. sqlx and every other crate stay quiet.
-const DEFAULT_LOG_FILTER: &str = "gatekeeper=info,tower_http=info";
+/// What the gateway logs when `RUST_LOG` is unset: Gatekeeper's own lines
+/// and the request log. sqlx and every other crate stay quiet.
+pub const GATEWAY_LOG_DEFAULT: &str = "gatekeeper=info,tower_http=info";
+
+/// What the keys CLI logs when `RUST_LOG` is unset: warnings and errors from
+/// any crate. It reads `DATABASE_URL`, so the directive below matters to it
+/// as much as to the gateway (review change 2).
+pub const CLI_LOG_DEFAULT: &str = "warn";
 
 /// Always added after `RUST_LOG`. sqlx-postgres's options module logs an
 /// unrecognised `DATABASE_URL` parameter with its value, and a malformed
@@ -18,14 +23,15 @@ const DEFAULT_LOG_FILTER: &str = "gatekeeper=info,tower_http=info";
 /// more specific still, and would.
 const SECRET_BEARING: &str = "sqlx_postgres::options=off";
 
-/// The log filter: `RUST_LOG` when it is set, the default otherwise, and the
-/// secret-bearing sqlx lines switched off after either.
-pub fn log_filter(rust_log: Option<&str>) -> anyhow::Result<EnvFilter> {
+/// The log filter: `RUST_LOG` when it is set, `default` otherwise, and the
+/// secret-bearing sqlx lines switched off after either. Every program built
+/// from this crate gets its filter here, so none can miss the directive.
+pub fn log_filter(rust_log: Option<&str>, default: &str) -> anyhow::Result<EnvFilter> {
     let filter = match rust_log {
         Some(directives) => {
             EnvFilter::try_new(directives).context("RUST_LOG is not a valid log filter")?
         }
-        None => EnvFilter::new(DEFAULT_LOG_FILTER),
+        None => EnvFilter::try_new(default).context("the default log filter does not parse")?,
     };
     let secret_bearing = SECRET_BEARING
         .parse()
@@ -102,26 +108,30 @@ mod tests {
             "the control half logs it: {control:?}"
         );
         // The real filter, from the broad RUST_LOG values an operator might
-        // set, and from none.
-        for rust_log in [
-            Some("trace"),
-            Some("sqlx=trace"),
-            Some("sqlx_postgres=trace"),
-            Some("sqlx_postgres::options=trace"),
-            None,
-        ] {
-            let filter = log_filter(rust_log).expect("a valid filter");
-            let logged = logged_while_parsing(filter, marker);
-            assert!(
-                !logged.contains(marker),
-                "RUST_LOG={rust_log:?}: {logged:?}"
-            );
+        // set, and from none, under the gateway's default and the CLI's,
+        // which lets every WARN through (review change 2).
+        for default in [GATEWAY_LOG_DEFAULT, CLI_LOG_DEFAULT] {
+            for rust_log in [
+                Some("trace"),
+                Some("sqlx=trace"),
+                Some("sqlx_postgres=trace"),
+                Some("sqlx_postgres::options=trace"),
+                None,
+            ] {
+                let filter = log_filter(rust_log, default).expect("a valid filter");
+                let logged = logged_while_parsing(filter, marker);
+                assert!(
+                    !logged.contains(marker),
+                    "default {default:?}, RUST_LOG={rust_log:?}: {logged:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn an_invalid_rust_log_is_refused() {
-        let err = log_filter(Some("gatekeeper=loud")).expect_err("not a level");
+        let err =
+            log_filter(Some("gatekeeper=loud"), GATEWAY_LOG_DEFAULT).expect_err("not a level");
         assert_eq!(err.to_string(), "RUST_LOG is not a valid log filter");
     }
 }

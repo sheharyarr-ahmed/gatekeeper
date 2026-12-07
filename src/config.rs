@@ -122,6 +122,19 @@ impl Config {
     }
 }
 
+/// `DATABASE_URL` alone, for the keys CLI: its value when it is set, as for
+/// the gateway, and the compose default otherwise. The CLI reads no other
+/// setting, so a broken gateway setting cannot stop it, and it never reads
+/// a provider key, the price file or Redis.
+pub fn database_url() -> anyhow::Result<SecretString> {
+    match env::var("DATABASE_URL") {
+        Ok(url) => Ok(url.into()),
+        Err(env::VarError::NotPresent) => Ok(Config::default().database_url),
+        // `VarError`'s own message would print the raw value.
+        Err(env::VarError::NotUnicode(_)) => bail!("DATABASE_URL is not valid UTF-8"),
+    }
+}
+
 /// The variable `name` as an opaque string; blank counts as unset. No error
 /// from here includes the value.
 fn opaque_env(name: &str) -> anyhow::Result<Option<String>> {
@@ -178,6 +191,26 @@ mod tests {
             assert_eq!(config.upstream_first_byte_timeout, Duration::from_secs(600));
             assert_eq!(config.upstream_idle_timeout, Duration::from_secs(600));
             assert_eq!(config.prices_file, PathBuf::from("config/prices.toml"));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn the_cli_reads_database_url_alone() {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            // A setting the gateway refuses does not stop the CLI's reader.
+            jail.set_env("GATEKEEPER_LISTEN_ADDR", "not-an-address");
+            assert!(Config::load().is_err(), "the gateway refuses the setting");
+            assert_eq!(
+                database_url().expect("the default").expose_secret(),
+                Config::default().database_url.expose_secret()
+            );
+            jail.set_env("DATABASE_URL", "postgres://cli@127.0.0.1:5432/other");
+            assert_eq!(
+                database_url().expect("the setting").expose_secret(),
+                "postgres://cli@127.0.0.1:5432/other"
+            );
             Ok(())
         });
     }

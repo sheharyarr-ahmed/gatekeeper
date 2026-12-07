@@ -11,9 +11,12 @@ use std::{
 };
 
 use bytes::Bytes;
-use gatekeeper::{config::Config, telemetry::log_filter};
+use gatekeeper::{
+    config::Config,
+    telemetry::{GATEWAY_LOG_DEFAULT, log_filter},
+};
 use secrecy::ExposeSecret;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -322,6 +325,24 @@ pub async fn migrated_test_db() -> PgPool {
     db
 }
 
+/// A new, empty database on the compose Postgres, for a test that must see
+/// what happens where nothing has run yet: its name, for the test to drop it
+/// when done, and its URL.
+pub async fn fresh_db() -> (String, String) {
+    let name = format!("gatekeeper_{}", unique("db").replace('-', "_"));
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&test_db())
+        .await
+        .unwrap_or_else(|err| panic!("create {name}: {err}. {START_THE_STACK}"));
+    let compose_url = Config::default().database_url;
+    let (server, _) = compose_url
+        .expose_secret()
+        .rsplit_once('/')
+        .expect("a database URL ends with the database name");
+    let url = format!("{server}/{name}");
+    (name, url)
+}
+
 pub fn pool_for(url: &str) -> PgPool {
     PgPoolOptions::new()
         .acquire_timeout(Duration::from_secs(3))
@@ -478,7 +499,7 @@ pub fn capture_logs() -> (Captured, DefaultGuard) {
         tracing_log::LogTracer::init().expect("no other logger is set in the test process");
     });
     let captured = Captured::default();
-    let filter = log_filter(Some("trace")).expect("a valid filter");
+    let filter = log_filter(Some("trace"), GATEWAY_LOG_DEFAULT).expect("a valid filter");
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(captured.clone())

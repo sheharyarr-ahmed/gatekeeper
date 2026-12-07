@@ -1,9 +1,11 @@
 //! Gatekeeper: a gateway in front of the OpenAI and Anthropic APIs.
 //!
-//! `main.rs` reads the configuration and serves [`app`] on a TCP listener.
+//! `main.rs` either serves [`app`] on a TCP listener or runs a command of
+//! the keys CLI ([`cli`]).
 //! The integration tests in `tests/api` serve the same router on a random
 //! local port, which is why this library target exists (decision O12).
 
+pub mod cli;
 pub mod config;
 mod error;
 pub mod keys;

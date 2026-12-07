@@ -2,6 +2,7 @@
 //! One test binary (this file plus its modules), so Cargo links once.
 
 mod anthropic;
+mod cli;
 mod errors;
 mod guard;
 mod health;
